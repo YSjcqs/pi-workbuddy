@@ -38,7 +38,7 @@ export class AutoSignScheduler {
   private controller: AbortController | undefined
   private generation = 0
   private run: Promise<void> | undefined
-  readonly state: AutoSignState = { pending: 0, failures: 0 }
+  readonly state: AutoSignState = { running: false, pending: 0, failures: 0 }
 
   constructor(
     private readonly config: Config,
@@ -82,7 +82,7 @@ export class AutoSignScheduler {
       void this.run
       this.scheduleRecheck(generation)
     }, delay)
-    this.timer.unref?.()
+    ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
 
   /** 只挑今天还没结论的号；全部已签时零网络请求。 */

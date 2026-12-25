@@ -192,6 +192,30 @@ function chatBaseFor(region: Region, domain?: string): string {
   return region === 'cn' ? 'https://copilot.tencent.com/v2' : `${globalBase(domain ?? '')}/v2`
 }
 
+/** pi 的 persist/stored 形状是 { models: [pi-ai Model], checkedAt }，不是 /v3/config 文档。 */
+export function snapshotFromStored(stored: Record<string, unknown>, region: Region): CatalogSnapshot {
+  const raw = Array.isArray(stored['models']) ? stored['models'] as Record<string, unknown>[] : []
+  const models = raw.filter(m => typeof m === 'object' && m !== null)
+  const details = new Map<string, ModelDetail>()
+  for (const model of models) {
+    const id = model['id']
+    if (typeof id !== 'string') continue
+    const name = typeof model['name'] === 'string' ? model['name'] : id
+    const multiplier = /· x(\d+(?:\.\d+)?)$/u.exec(name)?.[1]
+    details.set(id, {
+      id, name,
+      contextWindow: typeof model['contextWindow'] === 'number' ? model['contextWindow'] as number : 0,
+      maxTokens: typeof model['maxTokens'] === 'number' ? model['maxTokens'] as number : 0,
+      ...(multiplier === undefined ? {} : { multiplier: Number(multiplier) }),
+    })
+  }
+  return {
+    models, details, source: 'cache',
+    fetchedAt: typeof stored['checkedAt'] === 'number' ? stored['checkedAt'] as number : Date.now(),
+    configKeys: [], promos: [],
+  }
+}
+
 async function readConfig(response: Response): Promise<Record<string, unknown>> {
   const text = await response.text()
   let parsed: unknown

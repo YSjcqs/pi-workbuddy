@@ -10,8 +10,11 @@ const agentDir = join(home, '.pi', 'agent')
 mkdirSync(join(agentDir, 'workbuddy', 'multi'), { recursive: true })
 process.env['HOME'] = home
 process.env['PI_CODING_AGENT_DIR'] = agentDir
-for (const key of ['WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AT_REST_KEY', 'WORKBUDDY_PLUGIN_DATA_DIR',
-  'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']) delete process.env[key]
+for (const key of ['WORKBUDDY_AT_REST_KEY', 'WORKBUDDY_APP_EXECUTABLE', 'WB_CHECKIN_AUTO', 'WB_OPEN_BROWSER',
+  'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'WORKBUDDY_PLUGIN_DATA_DIR',
+  'USERPROFILE', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432']) delete process.env[key]
+// 短路桌面端候选，保证测试绝不读真实登录态
+process.env['WORKBUDDY_AUTH_FILE'] = join(home, '.pi', 'agent', 'missing-desktop.info')
 
 writeFileSync(join(agentDir, 'workbuddy', 'multi', 'a.json'), JSON.stringify({
   format: 1, accountId: 'u1',
@@ -51,21 +54,24 @@ test('classifyError 五档分级逐条正确', () => {
   assert.equal(classifyError({ status: 500 })?.switchAccount, false, '5xx 不换号')
 })
 
-test('SSE：同帧两个并行 tool_calls 各拿不同 index；arguments 分片沿用原 index', async () => {
+test('SSE：并行 tool_calls 各拿不同 index；交错 arguments 分片轮转归属', async () => {
   const a = frame({ choices: [{ delta: { tool_calls: [
     { id: 'c1', type: 'function', function: { name: 'edit', arguments: '{"a":' } },
     { id: 'c2', type: 'function', function: { name: 'read', arguments: '{"b":' } },
   ] } }] })
   const b = frame({ choices: [{ delta: { tool_calls: [
     { function: { arguments: '1}' } },
+    { function: { arguments: '2}' } },
   ] } }] })
   const out = await readAll(normalizeSse(streamOf(`${a}${b}data: [DONE]\n\n`)))
   const frames = out.split('\n\n').filter(f => f.startsWith('data: {'))
   const first = JSON.parse(frames[0].slice(5)).choices[0].delta.tool_calls
   assert.equal(first[0].index, 0)
   assert.equal(first[1].index, 1)
-  const second = JSON.parse(frames[1].slice(5)).choices[0].delta.tool_calls[0]
-  assert.equal(second.index, 1, '无 id 的 arguments 分片归到最后一个调用')
+  const second = JSON.parse(frames[1].slice(5)).choices[0].delta.tool_calls
+  assert.deepEqual(second.map(c => c.index), [0, 1], '交错分片应按顺序轮转归属两个调用')
+  assert.deepEqual(JSON.parse(first[0].function.arguments + second[0].function.arguments), { a: 1 })
+  assert.deepEqual(JSON.parse(first[1].function.arguments + second[1].function.arguments), { b: 2 })
 })
 
 test('SSE：空流明确报错，不静默结束', async () => {

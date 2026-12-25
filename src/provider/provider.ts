@@ -7,7 +7,7 @@
  *   · 不做 DSML 文本恢复，不做 delta.content 改写。
  */
 
-import { fetchConfig, fallbackCatalog, projectConfig, type CatalogSnapshot, type ModelDetail } from './catalog.ts'
+import { fetchConfig, fallbackCatalog, projectConfig, snapshotFromStored, type CatalogSnapshot, type ModelDetail } from './catalog.ts'
 import { createChatFetch, REQUEST_TIMEOUT_MS } from './transport.ts'
 import { preparePayload } from './payload.ts'
 import { PROVIDER_IDS, PROVIDER_NAMES, readSlot, slotToCredential, type OAuthSlot } from '../protocol/identity.ts'
@@ -199,7 +199,7 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
         const stored = context['stored']
         if (typeof stored === 'object' && stored !== null) {
           try {
-            const restored = projectConfig(stored as Record<string, unknown>, region, 'cache')
+            const restored = snapshotFromStored(stored as Record<string, unknown>, region)
             if (restored.models.length > 0) {
               await applyCatalog(restored, context)
               return
@@ -216,7 +216,7 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
       if (effective === undefined) return
       try {
         const next = await fetchConfig(effective, region, context['signal'] as AbortSignal | undefined)
-        await applyCatalog(next, context)
+        await applyCatalog(next, context, { models: next.models, checkedAt: Date.now() })
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error)
         // 保留上一份目录，不假装成新目录
@@ -231,7 +231,7 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
     },
   }
 
-  async function applyCatalog(next: CatalogSnapshot, context?: Record<string, unknown>): Promise<void> {
+  async function applyCatalog(next: CatalogSnapshot, context?: Record<string, unknown>, persist?: Record<string, unknown>): Promise<void> {
     const install = (): void => {
       catalog = next
       catalogFetchedAt = Date.now()
@@ -239,7 +239,7 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
     }
     const publish = context?.['publish']
     if (typeof publish === 'function') {
-      const accepted = await (publish as (v: unknown) => unknown)({ update: install })
+      const accepted = await (publish as (v: unknown) => unknown)({ ...(persist === undefined ? {} : { persist }), update: install })
       if (accepted === false) return
       return
     }

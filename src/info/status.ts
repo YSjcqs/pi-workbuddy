@@ -5,7 +5,7 @@ import { listAccounts, recordKey, readRecords, workbuddyDataDir } from '../proto
 import { readJsonObject, writeJsonQuietly } from '../protocol/jsonfile.ts'
 import { beijingDay } from '../protocol/time.ts'
 import { isAvailable, faultSummary } from '../protocol/failover.ts'
-import { fetchCreditBalanceLookup, fetchStatus } from '../protocol/checkin.ts'
+import { fetchCreditBalanceLookup, fetchStatus, type CreditLookup } from '../protocol/checkin.ts'
 import { displayContext, resolveMaskLevel, scrubSecrets } from '../protocol/mask.ts'
 import { PROVIDER_IDS } from '../protocol/identity.ts'
 import type { SessionNote } from '../session.ts'
@@ -88,7 +88,7 @@ export function createStatusHub(
       lastBalanceAt = Date.now()
       const accounts = listAccounts()
       const lookups = await Promise.all(accounts.map(a =>
-        fetchCreditBalanceLookup(a, AbortSignal.timeout(20_000)).catch(() => ({ reason: '查询异常' }))))
+        fetchCreditBalanceLookup(a, AbortSignal.timeout(20_000)).catch((): CreditLookup => ({ reason: '查询异常' }))))
       if (accounts.length > 0) {
         const status = await fetchStatus(accounts[0]).catch(() => undefined)
         streakDays = status?.streakDays

@@ -37,8 +37,8 @@ export default async function workbuddyOwn(pi: ExtensionAPI): Promise<void> {
     cn: createWorkbuddyProvider('cn', api),
     global: createWorkbuddyProvider('global', api),
   }
-  pi.registerProvider(bundles.cn.provider as never)
-  pi.registerProvider(bundles.global.provider as never)
+  pi.registerProvider(bundles.cn.provider)
+  pi.registerProvider(bundles.global.provider)
 
   const diagnostics = new Diagnostics()
   const note = (entry: SessionNote): void => {

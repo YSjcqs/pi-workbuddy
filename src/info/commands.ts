@@ -37,7 +37,7 @@ export interface CommandDeps {
   bundles: Record<'cn' | 'global', ProviderBundle>
   autoFailover: { value: boolean }
   activeModel: () => { provider?: string, id?: string } | undefined
-  reload?: () => void
+  reload?: () => void | Promise<void>
   /** 会话级 UI，供后台登录在命令 handler 返回后继续通知/更新 footer。 */
   notify?: (message: string, type?: 'info' | 'warning' | 'error') => void
   setStatus?: (key: string, text: string | undefined) => void
@@ -496,7 +496,9 @@ export async function dispatch(ctx: CommandUi, args: string, deps: CommandDeps):
         try { ctx.notify(await bundle.refresh(true), 'info') }
         catch (error) { ctx.notify(`目录刷新失败：${error instanceof Error ? error.message : String(error)}`, 'warning') }
       }
-      deps.reload?.()
+      if (deps.reload !== undefined) {
+        try { await deps.reload() } catch (error) { ctx.notify(`重载失败：${error instanceof Error ? error.message : String(error)}`, 'warning') }
+      }
       return
     }
     case 'failover': {

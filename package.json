@@ -26,7 +26,8 @@
   "scripts": {
     "test": "node --experimental-transform-types --test test/*.test.mjs",
     "smoke": "pi -e ./src/index.ts --list-models",
-    "login": "node --experimental-transform-types bin/scan-login.mjs"
+    "login": "node --experimental-transform-types bin/scan-login.mjs",
+    "typecheck": "npx --yes -p typescript@5 tsc -p tsconfig.check.json --noEmit"
   },
   "files": [
     "src",

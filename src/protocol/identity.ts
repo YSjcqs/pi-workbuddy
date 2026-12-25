@@ -118,7 +118,7 @@ export async function activateAccount(account: Account, raw?: unknown): Promise<
   try {
     const backupPath = writeJsonAtomic(
       authFilePath(),
-      { ...readJsonObject(authFilePath()), [providerId]: slotFor(account) },
+      { ...readJsonObject<Record<string, unknown>>(authFilePath()), [providerId]: slotFor(account) },
       { backup: true },
     )
     refreshSnapshot(raw, providerId)

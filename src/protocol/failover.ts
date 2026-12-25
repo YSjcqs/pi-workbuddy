@@ -123,9 +123,12 @@ const NETWORK_WORDS = ['econnreset', 'etimedout', 'enotfound', 'fetch failed', '
  * 认不出来返回 undefined —— **认不出来就不换号**。
  */
 export function classifyError(input: ErrorSignal): FaultVerdict | undefined {
-  const text = `${input.message ?? ''} ${input.bodyText ?? ''}`.toLowerCase()
   const status = input.status ?? 0
   const code = input.code ?? 0
+  // 有结构化 code/http 状态时只用结构判定，不扫上游响应体文本：
+  // body 里出现「限流」「积分不足」等词不该覆盖业务码的真实含义。
+  const structured = code !== 0 || status === 401 || status === 429 || status >= 500
+  const text = structured ? '' : `${input.message ?? ''} ${input.bodyText ?? ''}`.toLowerCase()
   const revoked = (detail: string): FaultVerdict => ({ kind: 'revoked', switchAccount: true, cooldownMs: 0, detail })
   const swap = (kind: FaultKind, cooldownMs: number, detail: string): FaultVerdict =>
     ({ kind, switchAccount: true, cooldownMs, detail })
@@ -138,9 +141,12 @@ export function classifyError(input: ErrorSignal): FaultVerdict | undefined {
   if (code === CODE_CREDITS_EXHAUSTED || hasSome(text, QUOTA_WORDS)) {
     return swap('quota', Math.max(0, nextBeijingMidnight() - Date.now()), '积分耗尽，换下一个号（明天自动恢复）')
   }
+  // --- 模型排队：与账号无关，换号没用 ---
+  if (code >= CODE_QUEUE_POSITION && code <= CODE_QUEUE_PER_ACCOUNT) {
+    return { kind: 'upstream-busy', switchAccount: false, cooldownMs: 0, detail: '模型排队中，与账号无关；稍后重试或换模型（不换号）' }
+  }
   // --- 限流 / 环境异常 ---
-  if (status === 429 || code === CODE_RATE_LIMIT
-    || (code >= CODE_QUEUE_POSITION && code <= CODE_QUEUE_PER_ACCOUNT) || hasSome(text, RATE_WORDS)) {
+  if (status === 429 || code === CODE_RATE_LIMIT || hasSome(text, RATE_WORDS)) {
     return swap('rate-limited', RATE_LIMITED_COOLDOWN_MS, '被限流，换下一个号（10 分钟后该号自动恢复）')
   }
   // --- 上游忙：换号没用，退避重试 ---

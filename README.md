@@ -88,8 +88,9 @@ provider id：`workbuddy`（国内）、`workbuddy-global`（国际）；命令�
 ## 验证
 
 ```bash
-npm test          # 42 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
+npm test          # 56 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
 npm run smoke     # pi -e ./src/index.ts --list-models
+npm run typecheck # tsc --noEmit（宿主模块用 types/pi-stub.d.ts 的最小声明）
 ```
 
 已实测：桌面端 at-rest 密钥自动探测成功；`/v3/config` 拉到 42 个国内模型与 27 个顶层字段；
