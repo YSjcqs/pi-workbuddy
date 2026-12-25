@@ -9,7 +9,7 @@
  */
 
 import {
-  GLOBAL_CONFIG_PATH, MODELS_CATALOG_PATH, PRODUCT_UA, chatBase, originReferer, type Region,
+  GLOBAL_CONFIG_PATH, MODELS_CATALOG_PATH, PRODUCT_UA, chatBase, globalBase, originReferer, type Region,
 } from '../protocol/upstream.ts'
 import { envelopeData, intOf, strOf } from '../protocol/fields.ts'
 import { isPlainObject } from '../protocol/jsonfile.ts'
@@ -101,7 +101,7 @@ function billingRules(config: Record<string, unknown>): { pro: Set<string>, free
 }
 
 /** 把上游文档投影成 pi 的模型数组 + 展示用细节。绝不把未知字段当 0/true。 */
-export function projectConfig(config: Record<string, unknown>, region: Region, source: CatalogSnapshot['source']): CatalogSnapshot {
+export function projectConfig(config: Record<string, unknown>, region: Region, source: CatalogSnapshot['source'], domain?: string): CatalogSnapshot {
   const { pro, free, promos } = billingRules(config)
   const available = Array.isArray(config['availableModels']) && config['availableModels'].length > 0
     ? new Set(config['availableModels'] as unknown[])
@@ -152,7 +152,7 @@ export function projectConfig(config: Record<string, unknown>, region: Region, s
       name: multiplier === undefined ? name : `${name} · x${multiplier.toFixed(2)}`,
       provider: PROVIDER_IDS[region],
       api: 'openai-completions',
-      baseUrl: chatBaseFor(region),
+      baseUrl: chatBaseFor(region, domain),
       reasoning: efforts.length > 0 || defaultEffort !== undefined,
       input: supportsImages === true ? ['text', 'image'] : ['text'],
       cost: { ...COST },
@@ -186,9 +186,10 @@ export function projectConfig(config: Record<string, unknown>, region: Region, s
   }
 }
 
-/** pi 的 openai-completions 会在 baseUrl 后追加 /chat/completions，所以这里必须带 /v2。 */
-function chatBaseFor(region: Region): string {
-  return region === 'cn' ? 'https://copilot.tencent.com/v2' : 'https://www.workbuddy.ai/v2'
+/** pi 的 openai-completions 会在 baseUrl 后追加 /chat/completions，所以这里必须带 /v2；
+ * 国际版还要跟凭据签发域（workbuddy.ai / codebuddy.ai），否则网关会以 HTML 401 拒绝。 */
+function chatBaseFor(region: Region, domain?: string): string {
+  return region === 'cn' ? 'https://copilot.tencent.com/v2' : `${globalBase(domain ?? '')}/v2`
 }
 
 async function readConfig(response: Response): Promise<Record<string, unknown>> {
@@ -223,7 +224,7 @@ export async function fetchConfig(credential: AccountCredential, region: Region,
     ? AbortSignal.timeout(20_000)
     : AbortSignal.any([signal, AbortSignal.timeout(20_000)])
   const read = async (path: string): Promise<CatalogSnapshot> =>
-    projectConfig(await readConfig(await fetch(`${base}${path}`, { headers, signal: timeout })), region, 'remote')
+    projectConfig(await readConfig(await fetch(`${base}${path}`, { headers, signal: timeout })), region, 'remote', credential.domain)
   try {
     return await read(GLOBAL_CONFIG_PATH)
   } catch (error) {

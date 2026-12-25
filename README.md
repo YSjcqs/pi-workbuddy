@@ -40,8 +40,8 @@ provider id：`workbuddy`（国内）、`workbuddy-global`（国际）；命令�
 
 | 入口 | 用法 |
 |---|---|
-| **最直观** | `/workbuddy add` → 选 **扫码登录（国内版 · 打开链接扫码）** 或 **（国际版 · 打开链接登录）** |
-| pi TUI 其它入口 | `/workbuddy login [cn\|global]`；`/login` 选 **WorkBuddy (CN)** / **WorkBuddy AI (Global)** |
+| **最直观** | `/workbuddy add` → 选 **扫码登录（国内版 · 打开链接扫码）** 或 **（国际版 · 打开链接登录）**；登录在后台等待，命令立即返回，`/workbuddy login cancel` 或会话结束可取消 |
+| pi TUI 其它入口 | `/workbuddy login [cn\|global \| cancel]`；`/login` 选 **WorkBuddy (CN)** / **WorkBuddy AI (Global)** |
 | 一次性 CLI | `npm run login -- --region cn [--minutes 30] [--activate]`，打印链接后在本进程轮询，成功后入库（`--activate` 才写 `auth.json` 槽位） |
 
 改过扩展代码后，在已打开的 pi 会话里先敲 `/reload` 才会看到新菜单。
@@ -88,7 +88,7 @@ provider id：`workbuddy`（国内）、`workbuddy-global`（国际）；命令�
 ## 验证
 
 ```bash
-npm test          # 36 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
+npm test          # 42 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
 npm run smoke     # pi -e ./src/index.ts --list-models
 ```
 

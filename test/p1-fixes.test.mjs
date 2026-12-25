@@ -112,8 +112,8 @@ test('可重试失败（批次取消）不落当天结论，下次仍会重跑',
   try {
     const results = await runMany(listAccounts(), { concurrency: 1, retries: 0, signal: AbortSignal.timeout(20) })
     assert.ok(results.length === 1)
-    const file = join(agentDir, 'workbuddy', 'workbuddy-checkin.json')
-    const records = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
+    const { readRecords } = await import('../src/protocol/accounts.ts')
+    const records = readRecords()
     assert.equal(Object.keys(records).length, 0, '重试型失败不能锁死当天')
   } finally {
     globalThis.fetch = originalFetch

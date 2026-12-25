@@ -533,18 +533,40 @@ function recordPath(): string {
   return join(workbuddyDataDir(), 'workbuddy-checkin.json')
 }
 
+/** 每个账号一个文件，避免多进程 read-modify-write 丢记录。 */
+function recordDir(): string {
+  return join(workbuddyDataDir(), 'checkin-records')
+}
+
+function recordFile(region: Region, id: string): string {
+  return join(recordDir(), `${region}-${id}.json`)
+}
+
 /** 记录键与 provider 一致：`<region>|<accountId>`。 */
 export function recordKey(region: Region, id: string): string {
   return `${region}|${id}`
 }
 
+/** 兼容旧的单一记录文件 + 新的按账号分文件；新文件优先。 */
 export function readRecords(): RecordFile {
-  return readJsonObject<RecordFile>(recordPath())
+  const out = readJsonObject<RecordFile>(recordPath())
+  try {
+    if (!existsSync(recordDir())) return out
+    for (const name of readdirSync(recordDir())) {
+      if (!name.endsWith('.json')) continue
+      const key = name.slice(0, -5).replace('-', '|')
+      const record = readJsonObject<DayRecord>(join(recordDir(), name))
+      if (typeof record['day'] === 'string' && typeof record['outcome'] === 'string') {
+        out[key] = record as unknown as DayRecord
+      }
+    }
+  } catch {
+    // 状态目录读不了不该打断展示
+  }
+  return out
 }
 
 export function saveRecord(region: Region, id: string, record: DayRecord): void {
-  const file = readRecords()
-  file[recordKey(region, id)] = record
-  // 只读数据目录只影响下次离线展示，绝不让签到本身失败
-  writeJsonQuietly(recordPath(), file)
+  // 单账号原子写：不再读整份记录再覆写，跨 pi 窗口/CLI 并发也只是各自 rename 自己的文件。
+  writeJsonQuietly(recordFile(region, id), record)
 }

@@ -6,7 +6,7 @@ import { readJsonObject, writeJsonQuietly } from '../protocol/jsonfile.ts'
 import { beijingDay } from '../protocol/time.ts'
 import { isAvailable, faultSummary } from '../protocol/failover.ts'
 import { fetchCreditBalanceLookup, fetchStatus } from '../protocol/checkin.ts'
-import { displayContext, resolveMaskLevel } from '../protocol/mask.ts'
+import { displayContext, resolveMaskLevel, scrubSecrets } from '../protocol/mask.ts'
 import { PROVIDER_IDS } from '../protocol/identity.ts'
 import type { SessionNote } from '../session.ts'
 import type { Config } from '../config.ts'
@@ -17,21 +17,31 @@ const NOTES_PATH = () => join(workbuddyDataDir(), 'proxy-diagnostics.json')
 const MAX_NOTES = 200
 const BALANCE_TTL_MS = 60_000
 
+/** 落盘前一律按 mask 档脱敏；full 档（TUI 默认）在这里不生效，避免原文进文件。 */
+function sanitize(text: string): string {
+  return displayContext('mask', listAccounts()).scrub(scrubSecrets(String(text))).slice(0, 400)
+}
+
 export class Diagnostics {
   private notes: SessionNote[] = []
 
   constructor() {
     const saved = readJsonObject(NOTES_PATH())['notes']
-    if (Array.isArray(saved)) this.notes = saved.slice(-MAX_NOTES) as SessionNote[]
+    if (Array.isArray(saved)) {
+      this.notes = (saved.slice(-MAX_NOTES) as SessionNote[])
+        .map(n => ({ ...n, text: sanitize(String(n.text ?? '')) }))
+    }
   }
 
   note(entry: SessionNote): void {
-    this.notes.push(entry)
+    this.notes.push({ ...entry, text: sanitize(entry.text) })
     if (this.notes.length > MAX_NOTES) this.notes = this.notes.slice(-MAX_NOTES)
     writeJsonQuietly(NOTES_PATH(), { notes: this.notes })
   }
 
-  recent(count = 20): SessionNote[] { return this.notes.slice(-count).reverse() }
+  recent(count = 20): SessionNote[] {
+    return this.notes.slice(-count).reverse().map(n => ({ ...n, text: sanitize(n.text) }))
+  }
   clear(): void { this.notes = []; writeJsonQuietly(NOTES_PATH(), { notes: [] }) }
 }
 
@@ -109,11 +119,11 @@ export function checkinSummary(): string {
   const accounts = listAccounts()
   const records = readRecords()
   const day = beijingDay()
-  const ui = displayContext(resolveMaskLevel(), accounts)
+  const ui = displayContext('mask', accounts)
   const lines = accounts.map(a => {
     const record = records[recordKey(a.region, a.id)]
     return `  ${ui.name(a)}：${record?.day === day ? `${record.outcome}${record.credit === undefined ? '' : ` +${record.credit}`}` : '无记录'}`
   })
   const faults = faultSummary(accounts)
-  return [...lines, ...(faults.length > 0 ? ['', '  冷却/故障：', ...faults.map(f => `    ${f}`)] : [])].join('\n')
+  return [...lines, ...(faults.length > 0 ? ['', '  冷却/故障：', ...faults.map(f => `    ${ui.scrub(scrubSecrets(f))}`)] : [])].join('\n')
 }

@@ -9,7 +9,7 @@ import {
 import { describeAtRestKey, describeAtRestKeyDiagnostics } from '../protocol/at-rest.ts'
 import { readJsonObject } from '../protocol/jsonfile.ts'
 import { beijingDay, daysLeftOf } from '../protocol/time.ts'
-import { displayContext, resolveMaskLevel } from '../protocol/mask.ts'
+import { displayContext, resolveMaskLevel, scrubSecrets } from '../protocol/mask.ts'
 import { doctorBlock, outcomeText, regionLabel, sourceLabel, type Row } from '../protocol/view.ts'
 import { fetchCreditBalanceLookup, fetchStatus, type CreditLookup } from '../protocol/checkin.ts'
 import { accountsPendingToday, runMany, summarize, totalCredit } from '../protocol/runner.ts'
@@ -38,8 +38,9 @@ export interface CommandDeps {
   autoFailover: { value: boolean }
   activeModel: () => { provider?: string, id?: string } | undefined
   reload?: () => void
-  /** 命令上下文的取消信号（若有） */
-  signal?: AbortSignal
+  /** 会话级 UI，供后台登录在命令 handler 返回后继续通知/更新 footer。 */
+  notify?: (message: string, type?: 'info' | 'warning' | 'error') => void
+  setStatus?: (key: string, text: string | undefined) => void
 }
 
 const SUBCOMMANDS = [
@@ -218,21 +219,21 @@ async function showDoctor(ctx: CommandUi, deps: CommandDeps): Promise<void> {
   const lines = [
     'WorkBuddy 诊断',
     '',
-    `北京日：${beijingDay()} · at-rest 密钥：${describeAtRestKey()}`,
+    `北京日：${beijingDay()} · at-rest 密钥：${displayContext('mask', accounts).scrub(scrubSecrets(describeAtRestKey()))}`,
     `自动签到：${deps.config.checkinAuto ? 'on' : 'off'}（${deps.scheduler.state.lastSummary ?? '未运行'}）· 自动换号：${deps.autoFailover.value ? 'on' : 'off'}`,
     '',
     'provider 准入：',
-    ...Object.values(PROVIDER_IDS).map(id => `  ${slotState(id) === 'ready' ? '✓' : '⚠'} ${id}：${slotState(id)}（uid ${activeUidFor(id) ?? '空'}）`),
+    ...Object.values(PROVIDER_IDS).map(id => `  ${slotState(id) === 'ready' ? '✓' : '⚠'} ${id}：${slotState(id)}（uid ${(activeUidFor(id) ?? '空').slice(0, 8)}***）`),
     '',
-    ...describeAtRestKeyDiagnostics().map(line => `  ${line}`),
+    ...describeAtRestKeyDiagnostics().map(line => `  ${displayContext('mask', accounts).scrub(scrubSecrets(line))}`),
     '',
-    `账号 ${accounts.length} 个 · 桌面端：${desktop.reason ?? `${desktop.accounts?.length ?? 0} 个`}`,
+    `账号 ${accounts.length} 个 · 桌面端：${displayContext('mask', accounts).scrub(scrubSecrets(String(desktop.reason ?? `${desktop.accounts?.length ?? 0} 个`)))}`,
     '',
     '今日签到：',
     checkinSummary(),
     '',
     '最近请求/工具事件：',
-    ...deps.diagnostics.recent(8).map(n => `  ${new Date(n.at).toISOString().slice(11, 19)} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext(resolveMaskLevel(), listAccounts()).scrub(n.text.slice(0, 160))}`),
+    ...deps.diagnostics.recent(8).map(n => `  ${new Date(n.at).toISOString().slice(11, 19)} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext('mask', listAccounts()).scrub(scrubSecrets(n.text)).slice(0, 160)}`),
   ]
   const { balances, lookups } = await balancesOf(accounts)
   const doctorPackages = packageLines(lookups, accounts)
@@ -240,7 +241,7 @@ async function showDoctor(ctx: CommandUi, deps: CommandDeps): Promise<void> {
   for (const account of accounts) {
     lines.push(...doctorBlock({
       ...rowOf(account, ui, balances.get(recordKey(account.region, account.id))),
-      details: [`${sourceLabel(account.source)} · refreshToken ${account.refreshToken === '' ? '无' : '有'}`, account.filePath],
+      details: [`${sourceLabel(account.source)} · refreshToken ${account.refreshToken === '' ? '无' : '有'}`, '（来源路径已隐藏）'],
     }))
   }
   ctx.notify(lines.join('\n'), 'info')
@@ -276,7 +277,7 @@ async function useAccount(ctx: CommandUi, target: string): Promise<void> {
   ctx.notify(result.message, result.ok ? 'info' : 'error')
 }
 
-async function addAccount(ctx: CommandUi, pasted: string, config: Config): Promise<void> {
+async function addAccount(ctx: CommandUi, pasted: string, config: Config, deps: CommandDeps): Promise<void> {
   if (pasted !== '') {
     const credential = parseCredentialDocument(pasted)
     if (credential === undefined || !hasStableIdentity(credential)) {
@@ -292,7 +293,7 @@ async function addAccount(ctx: CommandUi, pasted: string, config: Config): Promi
     '粘贴完整凭据 JSON',
   ])
   if (choice === undefined) return
-  if (choice.startsWith('扫码登录')) return scanLogin(ctx, choice.includes('国际') ? 'global' : 'cn', config)
+  if (choice.startsWith('扫码登录')) return startBackgroundLogin(ctx, choice.includes('国际') ? 'global' : 'cn', config, deps)
   if (choice.startsWith('桌面端')) {
     const desktop = readDesktopAccount()
     if (desktop.account === undefined) { ctx.notify(`读不到桌面端账号：${desktop.reason ?? '未知'}`, 'warning'); return }
@@ -301,52 +302,141 @@ async function addAccount(ctx: CommandUi, pasted: string, config: Config): Promi
   }
   const input = await ctx.input('粘贴凭据 JSON', '')
   if (input === undefined || input.trim() === '') return
-  await addAccount(ctx, input.trim(), config)
+  await addAccount(ctx, input.trim(), config, deps)
 }
 
-/** 扫码登录：与 bin/scan-login.mjs 复用同一份 OAuth 协议层。成功后只入库；槽位为空时顺手激活。 */
-async function scanLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config, signal?: AbortSignal): Promise<void> {
+let loginController: AbortController | undefined
+let loginRegion: string | undefined
+
+/** 供 /workbuddy login cancel 与 session_shutdown 调用。 */
+let loginFooter: ((text: string | undefined) => void) | undefined
+
+export function cancelLogin(): boolean {
+  if (loginController === undefined) return false
+  loginController.abort(new Error('登录已取消'))
+  // 立即复位：cancel → 再 login 不必等旧轮询的 finally。
+  loginController = undefined
+  loginRegion = undefined
+  try { loginFooter?.(undefined) } catch { /* 会话已销毁 */ }
+  loginFooter = undefined
+  return true
+}
+
+export function loginStatus(): string | undefined {
+  return loginRegion === undefined ? undefined : `登录等待中（${loginRegion}）`
+}
+
+interface LoginUi {
+  notify(message: string, type?: 'info' | 'warning' | 'error'): void
+  setStatus?(key: string, text: string | undefined): void
+}
+
+/** UI 调用一律包 try/catch：/reload 或会话替换后旧 ctx 的 getter 会抛。 */
+function safeUi(ctx: CommandUi, deps: CommandDeps): LoginUi {
+  const emit = deps.notify ?? ((message, type) => ctx.notify(message, type))
+  const status = deps.setStatus
+  return {
+    notify: (message, type) => {
+      try { emit(message, type) } catch { /* 尽力而为 */ }
+    },
+    setStatus: (_key, text) => {
+      try { status?.('workbuddy-login', text) } catch { /* 尽力而为 */ }
+    },
+  }
+}
+
+/** 后台跑一次登录：命令 handler 立即返回，TUI 不被长轮询占住。 */
+function startBackgroundLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config, deps: CommandDeps): void {
+  if (loginController !== undefined) {
+    ctx.notify('已有登录在等待；/workbuddy login cancel 可取消。', 'warning')
+    return
+  }
+  const controller = new AbortController()
+  const ui = safeUi(ctx, deps)
+  const clear = (text: string | undefined): void => ui.setStatus?.('workbuddy-login', text)
+  try {
+    loginController = controller
+    loginRegion = region
+    loginFooter = clear
+    clear(`登录等待中（${region}）· /workbuddy login cancel 取消`)
+    ctx.notify('登录已在后台开始：浏览器会自动打开，完成后通知你；/workbuddy login cancel 可取消。', 'info')
+  } catch (error) {
+    // 同步段抛错不能留下「已有登录在等待」死锁。
+    loginController = undefined
+    loginRegion = undefined
+    loginFooter = undefined
+    ui.notify(`登录启动失败：${error instanceof Error ? error.message : String(error)}`, 'error')
+    return
+  }
+  void runLogin(ui, region, config, controller.signal)
+    .catch(error => {
+      console.warn('[workbuddy-proxy] 后台登录异常：', error instanceof Error ? error.message : error)
+      ui.notify('登录异常，已停止等待。', 'error')
+    })
+    .finally(() => {
+      if (loginController === controller) {
+        loginController = undefined
+        loginRegion = undefined
+        loginFooter = undefined
+      }
+      clear(undefined)
+    })
+}
+
+/** 可取消的等待：取消信号到达时立刻结束 sleep，不白等 2 秒。 */
+function sleepCancellable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return }
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+  })
+}
+
+async function runLogin(ui: LoginUi, region: 'cn' | 'global', config: Config, signal: AbortSignal): Promise<void> {
   const started = await oauthStart(region)
-  if ('error' in started) { ctx.notify(`登录发起失败：${started.error}`, 'error'); return }
+  if ('error' in started) { ui.notify(`登录发起失败：${started.error}`, 'error'); return }
   const opened = config.openBrowser ? openLoginUrl(started.verificationUri) : { opened: false }
-  ctx.notify([
+  ui.notify([
     opened.opened
       ? `扫码登录（${region === 'cn' ? '国内版' : '国际版'}）：已用系统默认浏览器打开登录页，页面里有二维码，`
       : `扫码登录（${region === 'cn' ? '国内版' : '国际版'}）：请在浏览器打开下面的链接，页面里会显示二维码，`,
     `用 WorkBuddy/CodeBuddy App 扫码并完成登录；已登录网页账号也可以直接在页面点确认。`,
     started.verificationUri,
     opened.reason === undefined ? '' : `（自动打开未执行：${opened.reason}）`,
-    `有效期 ${Math.round(started.expiresIn / 60)} 分钟，此命令会自动等待登录完成（无需再敲命令）…`,
+    `等待登录完成（/workbuddy login cancel 取消）…`,
   ].filter(line => line !== '').join('\n'), 'info')
   const deadline = Date.now() + started.expiresIn * 1000
   try {
-  for (;;) {
-    if (Date.now() > deadline) { ctx.notify('登录超时，请重新 /workbuddy login。', 'warning'); return }
-    if (signal?.aborted === true) { ctx.notify('登录已取消。', 'warning'); return }
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    const polled = await oauthPoll(started.loginId, region)
-    if (!polled.done) continue
-    if ('error' in polled) { ctx.notify(`登录失败：${polled.error}`, 'error'); return }
-    const account = polled.account
-    if (regionOfOAuthAccount(account) !== region) {
-      ctx.notify('该账号属于另一区域，请用 /workbuddy login global 或 cn。', 'warning'); return
+    for (;;) {
+      if (signal.aborted) { ui.notify('登录已取消。', 'warning'); return }
+      if (Date.now() > deadline) { ui.notify('登录超时，请重新 /workbuddy login。', 'warning'); return }
+      await sleepCancellable(2000, signal)
+      if (signal.aborted) { ui.notify('登录已取消。', 'warning'); return }
+      const polled = await oauthPoll(started.loginId, region)
+      // 取消可能落在 poll 在途；返回后必须再检查，绝不把账号写进去。
+      if (signal.aborted) { ui.notify('登录已取消。', 'warning'); return }
+      if (!polled.done) continue
+      if ('error' in polled) { ui.notify(`登录失败：${polled.error}`, 'error'); return }
+      const account = polled.account
+      if (regionOfOAuthAccount(account) !== region) {
+        ui.notify('该账号属于另一区域，请用 /workbuddy login global 或 cn。', 'warning'); return
+      }
+      const id = saveBookAccount({
+        accessToken: account.accessToken, refreshToken: account.refreshToken,
+        expiresAtMs: account.expiresAtMs, domain: account.domain, uid: account.uid,
+        ...(account.uin === undefined ? {} : { uin: account.uin }),
+        ...(account.nickname === undefined ? {} : { nickname: account.nickname }),
+        ...(account.enterpriseId === undefined ? {} : { enterpriseId: account.enterpriseId }),
+      })
+      let activated = ''
+      if (slotState(PROVIDER_IDS[region]) !== 'ready') {
+        const found = listAccounts().find(a => a.id === id)
+        if (found !== undefined) activated = (await activateAccount(found)).ok ? `，已激活为 ${PROVIDER_IDS[region]} 当前账号` : ''
+      }
+      ui.notify(`登录成功：${id} 已入库（uid ${account.uid.slice(0, 8)}***，域 ${account.domain}）${activated}。`
+        + (activated === '' ? ` 如需切换：/workbuddy use ${id}` : ''), 'info')
+      return
     }
-    const id = saveBookAccount({
-      accessToken: account.accessToken, refreshToken: account.refreshToken,
-      expiresAtMs: account.expiresAtMs, domain: account.domain, uid: account.uid,
-      ...(account.uin === undefined ? {} : { uin: account.uin }),
-      ...(account.nickname === undefined ? {} : { nickname: account.nickname }),
-      ...(account.enterpriseId === undefined ? {} : { enterpriseId: account.enterpriseId }),
-    })
-    let activated = ''
-    if (slotState(PROVIDER_IDS[region]) !== 'ready') {
-      const found = listAccounts().find(a => a.id === id)
-      if (found !== undefined) activated = (await activateAccount(found)).ok ? `，已激活为 ${PROVIDER_IDS[region]} 当前账号` : ''
-    }
-    ctx.notify(`登录成功：${id} 已入库（uid ${account.uid.slice(0, 8)}***，域 ${account.domain}）${activated}。`
-      + (activated === '' ? ` 如需切换：/workbuddy use ${id}` : ''), 'info')
-    return
-  }
   } finally {
     forgetLogin(started.loginId)
   }
@@ -359,18 +449,21 @@ export async function dispatch(ctx: CommandUi, args: string, deps: CommandDeps):
     case 'status': return showStatus(ctx, deps)
     case 'model': return showModel(ctx, deps, remainder)
     case 'doctor': return showDoctor(ctx, deps)
-    case 'key': return ctx.notify(['at-rest 密钥诊断', '', ...describeAtRestKeyDiagnostics().map(l => `  ${l}`)].join('\n'), 'info')
+    case 'key': return ctx.notify(['at-rest 密钥诊断', '', ...describeAtRestKeyDiagnostics().map(l => `  ${displayContext('mask', listAccounts()).scrub(scrubSecrets(l))}`)].join('\n'), 'info')
     case 'log': return ctx.notify(['最近诊断（不含凭据）', '', ...deps.diagnostics.recent(30).map(n =>
-      `  ${new Date(n.at).toISOString().slice(0, 19).replace('T', ' ')} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext(resolveMaskLevel(), listAccounts()).scrub(n.text.slice(0, 200))}`)].join('\n'), 'info')
+      `  ${new Date(n.at).toISOString().slice(0, 19).replace('T', ' ')} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext('mask', listAccounts()).scrub(scrubSecrets(n.text)).slice(0, 200)}`)].join('\n'), 'info')
     case 'sign': return signNow(ctx, deps, remainder)
     case 'use': return useAccount(ctx, remainder)
-    case 'add': return addAccount(ctx, remainder, deps.config)
+    case 'add': return addAccount(ctx, remainder, deps.config, deps)
     case 'login': {
       const wanted = remainder.trim().toLowerCase()
+      if (wanted === 'cancel') {
+        return ctx.notify(cancelLogin() ? '已取消登录等待。' : '当前没有登录等待。', 'info')
+      }
       if (wanted !== '' && wanted !== 'cn' && wanted !== 'global') {
         return ctx.notify('区域只能是 cn 或 global。', 'warning')
       }
-      return scanLogin(ctx, wanted === 'global' ? 'global' : 'cn', deps.config, deps.signal)
+      return startBackgroundLogin(ctx, wanted === 'global' ? 'global' : 'cn', deps.config, deps)
     }
     case 'credits': {
       const accounts = listAccounts()

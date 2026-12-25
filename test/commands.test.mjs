@@ -88,7 +88,8 @@ test('/workbuddy add 菜单里有扫码登录入口并真的进入 OAuth 流程'
   }, 'add', deps)
   assert.ok(options.some(o => o.includes('扫码登录（国内版')), '国内扫码选项缺失')
   assert.ok(options.some(o => o.includes('扫码登录（国际版')), '国际扫码选项缺失')
-  assert.match(out.join('\n'), /登录发起失败|扫码登录|请重新/, '选中扫码后应进入 OAuth 流程')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.match(out.join('\n'), /登录发起失败|后台开始|扫码登录/, '选中扫码后应进入后台 OAuth 流程')
 })
 
 test('status 会提示扫码登录入口', async () => {
@@ -102,6 +103,11 @@ test('明细补齐：credits/status 展示资源包与签到活动明细', async
   assert.match(credits, /签到活动/)
   assert.match(credits, /连签 3 天/)
   assert.match(await run('status'), /签到活动/)
+})
+
+test('登录真取消：/workbuddy login cancel 有明确入口且命令不阻塞', async () => {
+  const text = await run('login cancel')
+  assert.match(text, /没有登录等待|已取消登录等待/)
 })
 
 test('P0-4：余额全部读不到时显示未知与原因，绝不报 0', async () => {

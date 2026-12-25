@@ -10,6 +10,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -60,13 +61,25 @@ export function writeJsonAtomic(path: string, value: unknown, options: WriteOpti
     }
   }
 
-  const tmp = `${path}.tmp`
-  try {
-    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 })
-    renameSync(tmp, path)
-  } catch {
-    // rename 失败（跨设备/权限）时退回直接写，至少别把内容丢掉
-    writeFileSync(path, body, { encoding: 'utf8', mode: 0o600 })
+  // tmp 带 pid + 随机后缀：两个进程不会写同一个临时文件。
+  const tmp = `${path}.${process.pid}-${randomUUID().slice(0, 8)}.tmp`
+  writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 })
+  let renamed = false
+  for (let attempt = 0; attempt < 3 && !renamed; attempt++) {
+    try {
+      renameSync(tmp, path)
+      renamed = true
+    } catch {
+      // Windows 上目标被另一个进程读/写时 rename 会短暂 EPERM，重试而非立刻退回非原子直写。
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+    }
+  }
+  if (!renamed) {
+    try {
+      writeFileSync(path, body, { encoding: 'utf8', mode: 0o600 })
+    } finally {
+      try { unlinkSync(tmp) } catch { /* 尽力而为 */ }
+    }
   }
   return backupPath
 }

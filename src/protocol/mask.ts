@@ -144,6 +144,14 @@ export function pad(text: string, width: number): string {
   return text + ' '.repeat(Math.max(0, width - displayWidth(text)))
 }
 
+/** 兜底替换邮箱与常见凭据形态；诊断/日志落盘前必走，不依赖账号池。 */
+export function scrubSecrets(text: string): string {
+  return text
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/gu, '<email>')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gu, 'Bearer <redacted>')
+    .replace(/\b(?:token|accessToken|refreshToken|secret)[:="''\s-]{1,4}[A-Za-z0-9._-]{8,}/giu, '<redacted>')
+}
+
 /** 截到显示列宽内（超出用 `…` 收尾），再补空格。表格列靠它防串位。 */
 export function fit(text: string, width: number): string {
   if (displayWidth(text) <= width) return pad(text, width)
