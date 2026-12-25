@@ -1,0 +1,95 @@
+/** 信息面回归：/workbuddy 命令输出完整、不泄漏凭据。 */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+const home = mkdtempSync(join(tmpdir(), 'wbp-cmd-'))
+const agentDir = join(home, '.pi', 'agent')
+mkdirSync(join(agentDir, 'workbuddy', 'multi'), { recursive: true })
+process.env['HOME'] = home
+process.env['PI_CODING_AGENT_DIR'] = agentDir
+writeFileSync(join(agentDir, 'workbuddy', 'multi', 'a.json'), JSON.stringify({
+  format: 1, accountId: 'u1',
+  auth: { accessToken: 'FAKE_TOKEN_FOR_TEST', refreshToken: 'r', expiresAt: Date.now() + 86_400_000, domain: 'www.codebuddy.cn' },
+  account: { uid: 'u1', nickname: 'tester' },
+}))
+writeFileSync(join(agentDir, 'auth.json'), JSON.stringify({}))
+
+globalThis.fetch = async () => new Response(
+  JSON.stringify({ code: 0, data: { Response: { Data: { Accounts: [{ CapacityRemainPrecise: '12.5' }] } } } }),
+  { status: 200 },
+)
+
+const { dispatch, completions } = await import('../src/info/commands.ts')
+
+const emptyCatalog = () => ({
+  models: [], details: new Map(), source: 'fallback', fetchedAt: Date.now(), configKeys: ['models', 'modelPromotions'], promos: [],
+})
+const bundles = {
+  cn: { catalog: emptyCatalog, detail: () => undefined, refresh: async () => 'ok', provider: {} },
+  global: { catalog: emptyCatalog, detail: () => undefined, refresh: async () => 'ok', provider: {} },
+}
+const config = { checkinAuto: true, checkinQuiet: false, checkinScope: 'all', checkinDailyRecheck: true, gzip: true, sessionTrim: false, status: true, debug: false }
+const deps = {
+  config,
+  diagnostics: { recent: () => [{ at: Date.now(), kind: 'request', text: 'payload 2 条消息' }], note: () => {}, clear: () => {} },
+  scheduler: { summary: () => '签到 1/1', state: { lastSummary: '今日已签', pending: 0 }, stop() {}, start() {}, whenIdle: async () => {} },
+  statusHub: { text: () => 'WB · 1号', refresh: async () => {}, balances: () => new Map(), coolingCount: () => 0 },
+  bundles,
+  autoFailover: { value: true },
+  activeModel: () => ({ provider: 'workbuddy', id: 'glm-5.3' }),
+}
+
+async function run(args) {
+  const out = []
+  await dispatch({
+    notify: (message, type) => out.push([message, type]),
+    select: async () => undefined,
+    confirm: async () => false,
+    input: async () => undefined,
+  }, args, deps)
+  return out.map(([message]) => message).join('\n')
+}
+
+test('status：账号/积分/签到/目录字段/促销/自动签到/footer 全在，且不含 token', async () => {
+  const text = await run('status')
+  for (const key of ['积分合计', '今日', '模型目录', '/v3/config 顶层字段', '自动签到', 'footer']) {
+    assert.ok(text.includes(key), `status 缺少 ${key}`)
+  }
+  assert.ok(!text.includes('FAKE_TOKEN_FOR_TEST'))
+})
+
+test('doctor / log / auto / failover 输出可读且不含凭据', async () => {
+  for (const sub of ['doctor', 'log', 'auto', 'failover', 'key']) {
+    const text = await run(sub)
+    assert.ok(text.length > 10, `${sub} 输出过短`)
+    assert.ok(!text.includes('FAKE_TOKEN_FOR_TEST'), `${sub} 泄漏了 token`)
+  }
+  assert.match(await run('auto'), /启动 pi 即触发/)
+})
+
+test('/workbuddy add 菜单里有扫码登录入口并真的进入 OAuth 流程', async () => {
+  let options = []
+  const out = []
+  await dispatch({
+    notify: (message) => out.push(message),
+    select: async (_title, opts) => { options = opts; return opts[0] },
+    confirm: async () => false,
+    input: async () => undefined,
+  }, 'add', deps)
+  assert.ok(options.some(o => o.includes('扫码登录（国内版')), '国内扫码选项缺失')
+  assert.ok(options.some(o => o.includes('扫码登录（国际版')), '国际扫码选项缺失')
+  assert.match(out.join('\n'), /登录发起失败|扫码登录|请重新/, '选中扫码后应进入 OAuth 流程')
+})
+
+test('status 会提示扫码登录入口', async () => {
+  assert.match(await run('status'), /扫码登录：\/workbuddy login/)
+})
+
+test('命令补全只给已知子命令', () => {
+  assert.deepEqual(completions('mo').map(i => i.value), ['model'])
+  assert.deepEqual(completions('log').map(i => i.value), ['log', 'logout', 'login'])
+  assert.equal(completions('zzz'), null)
+})

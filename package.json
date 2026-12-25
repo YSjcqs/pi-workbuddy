@@ -1,0 +1,19 @@
+{
+  "name": "pi-workbuddy-proxy",
+  "version": "0.1.0",
+  "description": "WorkBuddy 国内/国际双区域 pi 扩展：native Provider、启动自动签到、完整信息面与会话保护",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "workbuddy", "codebuddy", "pi-extension", "checkin"],
+  "engines": { "node": ">=22.19" },
+  "pi": { "extensions": ["./src/index.ts"] },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --experimental-transform-types --test test/*.test.mjs",
+    "smoke": "pi -e ./src/index.ts --list-models",
+    "login": "node --experimental-transform-types bin/scan-login.mjs"
+  }
+}

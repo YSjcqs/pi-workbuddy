@@ -1,0 +1,15 @@
+# 不上传归属说明文件（按要求）
+NOTICE.md
+
+# 本地依赖与产物
+node_modules/
+*.bak-*
+*.log
+*.tmp
+test/tmp_*
+.pi/
+
+# 绝不提交凭据或本地状态
+auth.json*
+*.pem
+*.key

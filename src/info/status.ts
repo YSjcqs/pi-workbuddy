@@ -1,0 +1,112 @@
+/** 常驻信息面：诊断记录 + footer 状态（pi 1.5.2 的 ctx.ui.setStatus）。 */
+
+import { join } from 'node:path'
+import { listAccounts, recordKey, readRecords, workbuddyDataDir } from '../protocol/accounts.ts'
+import { readJsonObject, writeJsonQuietly } from '../protocol/jsonfile.ts'
+import { beijingDay } from '../protocol/time.ts'
+import { isAvailable, faultSummary } from '../protocol/failover.ts'
+import { fetchCreditBalanceLookup } from '../protocol/checkin.ts'
+import { displayContext, resolveMaskLevel } from '../protocol/mask.ts'
+import { PROVIDER_IDS } from '../protocol/identity.ts'
+import type { SessionNote } from '../session.ts'
+import type { Config } from '../config.ts'
+import type { AutoSignScheduler } from '../checkin/auto.ts'
+import type { ProviderBundle } from '../provider/provider.ts'
+
+const NOTES_PATH = () => join(workbuddyDataDir(), 'proxy-diagnostics.json')
+const MAX_NOTES = 200
+const BALANCE_TTL_MS = 60_000
+
+export class Diagnostics {
+  private notes: SessionNote[] = []
+
+  constructor() {
+    const saved = readJsonObject(NOTES_PATH())['notes']
+    if (Array.isArray(saved)) this.notes = saved.slice(-MAX_NOTES) as SessionNote[]
+  }
+
+  note(entry: SessionNote): void {
+    this.notes.push(entry)
+    if (this.notes.length > MAX_NOTES) this.notes = this.notes.slice(-MAX_NOTES)
+    writeJsonQuietly(NOTES_PATH(), { notes: this.notes })
+  }
+
+  recent(count = 20): SessionNote[] { return this.notes.slice(-count).reverse() }
+  clear(): void { this.notes = []; writeJsonQuietly(NOTES_PATH(), { notes: [] }) }
+}
+
+export interface StatusHub {
+  refresh(ctx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } }, force?: boolean): Promise<void>
+  text(): string
+  balances(): Map<string, number>
+  coolingCount(): number
+}
+
+export function createStatusHub(
+  config: Config,
+  diagnostics: Diagnostics,
+  scheduler: AutoSignScheduler,
+  bundles: Record<'cn' | 'global', ProviderBundle>,
+  activeModel: () => { provider?: string, id?: string } | undefined,
+): StatusHub {
+  const balances = new Map<string, number>()
+  let lastBalanceAt = 0
+
+  const text = (): string => {
+    const accounts = listAccounts()
+    const ui = displayContext(resolveMaskLevel(), accounts)
+    const model = activeModel()
+    const detail = model?.provider === PROVIDER_IDS.cn ? bundles.cn.detail(model.id ?? '')
+      : model?.provider === PROVIDER_IDS.global ? bundles.global.detail(model.id ?? '') : undefined
+    const total = [...balances.values()].reduce((sum, value) => sum + value, 0)
+    const cooling = accounts.filter(a => !isAvailable(a).ok).length
+    const parts = [
+      `WB · ${accounts.length}号`,
+      ...(balances.size > 0 ? [`积分 ${Math.round(total * 100) / 100}（${balances.size}/${accounts.length}）`] : []),
+      model?.id ? `模型 ${model.id}${detail?.multiplier === undefined ? '' : ` x${detail.multiplier.toFixed(2)}`}` : '',
+      scheduler.summary(),
+      ...(cooling > 0 ? [`冷却 ${cooling}`] : []),
+    ].filter(part => part !== '')
+    void ui
+    return parts.join(' · ')
+  }
+
+  const refresh = async (ctx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } }, force = false): Promise<void> => {
+    if (ctx.ui?.setStatus === undefined || !config.status) return
+    if (force || Date.now() - lastBalanceAt > BALANCE_TTL_MS) {
+      lastBalanceAt = Date.now()
+      const accounts = listAccounts()
+      const lookups = await Promise.all(accounts.map(a => fetchCreditBalanceLookup(a).catch(() => ({ reason: '查询异常' }))))
+      balances.clear()
+      accounts.forEach((account, index) => {
+        const value = lookups[index]?.balance?.remaining
+        if (value !== undefined) balances.set(recordKey(account.region, account.id), value)
+      })
+      if (lookups.some(l => l.reason !== undefined)) {
+        diagnostics.note({ at: Date.now(), kind: 'balance', text: `余额未读到：${lookups.filter(l => l.reason !== undefined).map(l => l.reason).join('；')}` })
+      }
+    }
+    ctx.ui.setStatus('workbuddy', text())
+  }
+
+  return {
+    refresh,
+    text,
+    balances: () => balances,
+    coolingCount: () => listAccounts().filter(a => !isAvailable(a).ok).length,
+  } as StatusHub & { balances(): Map<string, number> }
+}
+
+/** doctor / status 用的当日签到摘要，不含凭据。 */
+export function checkinSummary(): string {
+  const accounts = listAccounts()
+  const records = readRecords()
+  const day = beijingDay()
+  const ui = displayContext(resolveMaskLevel(), accounts)
+  const lines = accounts.map(a => {
+    const record = records[recordKey(a.region, a.id)]
+    return `  ${ui.name(a)}：${record?.day === day ? `${record.outcome}${record.credit === undefined ? '' : ` +${record.credit}`}` : '无记录'}`
+  })
+  const faults = faultSummary(accounts)
+  return [...lines, ...(faults.length > 0 ? ['', '  冷却/故障：', ...faults.map(f => `    ${f}`)] : [])].join('\n')
+}
