@@ -105,7 +105,10 @@ export async function billingPost(request: BillingRequest): Promise<BillingAnswe
     method: 'POST',
     headers: request.headers ?? billingHeaders(request.credential),
     body: JSON.stringify(request.body ?? {}),
-    signal: request.signal ?? AbortSignal.timeout(JSON_TIMEOUT_MS),
+    // 自动签到传的是批次 signal；单请求仍要有自己的 20s 上限。
+    signal: request.signal === undefined
+      ? AbortSignal.timeout(JSON_TIMEOUT_MS)
+      : AbortSignal.any([request.signal, AbortSignal.timeout(JSON_TIMEOUT_MS)]),
   })
   return readAnswer(response)
 }
@@ -217,7 +220,12 @@ export async function fetchStatus(
       { retryable: false },
     )
   }
-  return parseStatus(answer.data)
+  const wrapper = answer.data['Response']
+  const inner = typeof wrapper === 'object' && wrapper !== null && !Array.isArray(wrapper)
+    ? (wrapper as Record<string, unknown>)['Data'] : undefined
+  const data = typeof inner === 'object' && inner !== null && !Array.isArray(inner)
+    ? inner as Record<string, unknown> : answer.data
+  return parseStatus(data)
 }
 
 export interface ClaimResult {
@@ -255,11 +263,21 @@ export async function claimDaily(credential: AccountCredential, signal?: AbortSi
  * 口径的累计（`total_credits`，见 `CheckinStatus`）。两个字段含义不同、可能同时
  * 存在，所以分开报，绝不加在一起。
  */
+export interface CreditPackage {
+  /** 该资源包剩余可用积分。 */
+  remaining: number
+  /** 上游给什么就原样展示什么，不猜格式、不推算到期天数。 */
+  expiresAt?: string
+  capacityType?: number
+}
+
 export interface CreditBalance {
   /** 剩余可用积分（所有未过期资源包求和）。 */
   remaining: number
   /** 明细条数（资源包条目），排障用。 */
   packages?: number
+  /** 逐条资源包明细（用于「信息补齐」）。 */
+  items?: CreditPackage[]
 }
 
 /** 资源包条目里「还剩多少」：优先 Precise 字段，退化到整数，再按周期/总额切换。 */
@@ -292,15 +310,21 @@ function balanceOfUserResource(data: Record<string, unknown>): CreditBalance | u
   if (!Array.isArray(accounts)) return undefined
 
   let remaining = 0
-  let packages = 0
+  const items: CreditPackage[] = []
   for (const entry of accounts) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const raw = entry as Record<string, unknown>
-    packages += 1
     // 月度包即使剩余 0 也在列表里；非月度包剩 0 就是真的没有，跳过不影响求和
-    remaining += packageRemain(raw)
+    const value = packageRemain(raw)
+    remaining += value
+    const expiry = raw['PackageEndTime'] ?? raw['EndTime'] ?? raw['ExpireTime']
+    items.push({
+      remaining: value,
+      ...(typeof expiry === 'string' || typeof expiry === 'number' ? { expiresAt: String(expiry) } : {}),
+      ...(typeof raw['CapacityType'] === 'number' ? { capacityType: raw['CapacityType'] as number } : {}),
+    })
   }
-  return { remaining, packages }
+  return { remaining, packages: items.length, items }
 }
 
 /** 企业成员：`limitNum - credit`。 */

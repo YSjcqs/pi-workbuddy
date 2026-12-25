@@ -17,10 +17,17 @@ writeFileSync(join(agentDir, 'workbuddy', 'multi', 'a.json'), JSON.stringify({
 }))
 writeFileSync(join(agentDir, 'auth.json'), JSON.stringify({}))
 
-globalThis.fetch = async () => new Response(
-  JSON.stringify({ code: 0, data: { Response: { Data: { Accounts: [{ CapacityRemainPrecise: '12.5' }] } } } }),
-  { status: 200 },
-)
+globalThis.fetch = async (url) => {
+  if (String(url).includes('checkin-activity-status')) {
+    return new Response(JSON.stringify({ code: 0, data: {
+      active: true, today_checked_in: true, streak_days: 3, total_credits: 300,
+      activity_name: 'Daily', week_checkin_days: 2, daily_credit: 100,
+    } }), { status: 200 })
+  }
+  return new Response(JSON.stringify({ code: 0, data: { Response: { Data: {
+    Accounts: [{ CapacityRemainPrecise: '12.5', PackageEndTime: '2027-01-01' }],
+  } } } }), { status: 200 })
+}
 
 const { dispatch, completions } = await import('../src/info/commands.ts')
 
@@ -86,6 +93,28 @@ test('/workbuddy add 菜单里有扫码登录入口并真的进入 OAuth 流程'
 
 test('status 会提示扫码登录入口', async () => {
   assert.match(await run('status'), /扫码登录：\/workbuddy login/)
+})
+
+test('明细补齐：credits/status 展示资源包与签到活动明细', async () => {
+  const credits = await run('credits')
+  assert.match(credits, /资源包明细/)
+  assert.match(credits, /到期 2027-01-01/)
+  assert.match(credits, /签到活动/)
+  assert.match(credits, /连签 3 天/)
+  assert.match(await run('status'), /签到活动/)
+})
+
+test('P0-4：余额全部读不到时显示未知与原因，绝不报 0', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: 429, msg: 'rate limited' }), { status: 429 })
+  try {
+    const text = await run('status')
+    assert.match(text, /积分合计：未知/)
+    assert.match(text, /余额没读到/)
+    assert.ok(!text.includes('积分合计：0.00'), '不能把读不到报成 0 分')
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test('命令补全只给已知子命令', () => {

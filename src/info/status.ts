@@ -5,7 +5,7 @@ import { listAccounts, recordKey, readRecords, workbuddyDataDir } from '../proto
 import { readJsonObject, writeJsonQuietly } from '../protocol/jsonfile.ts'
 import { beijingDay } from '../protocol/time.ts'
 import { isAvailable, faultSummary } from '../protocol/failover.ts'
-import { fetchCreditBalanceLookup } from '../protocol/checkin.ts'
+import { fetchCreditBalanceLookup, fetchStatus } from '../protocol/checkin.ts'
 import { displayContext, resolveMaskLevel } from '../protocol/mask.ts'
 import { PROVIDER_IDS } from '../protocol/identity.ts'
 import type { SessionNote } from '../session.ts'
@@ -51,6 +51,7 @@ export function createStatusHub(
 ): StatusHub {
   const balances = new Map<string, number>()
   let lastBalanceAt = 0
+  let streakDays: number | undefined
 
   const text = (): string => {
     const accounts = listAccounts()
@@ -65,18 +66,23 @@ export function createStatusHub(
       ...(balances.size > 0 ? [`积分 ${Math.round(total * 100) / 100}（${balances.size}/${accounts.length}）`] : []),
       model?.id ? `模型 ${model.id}${detail?.multiplier === undefined ? '' : ` x${detail.multiplier.toFixed(2)}`}` : '',
       scheduler.summary(),
+      ...(streakDays === undefined ? [] : [`连签 ${streakDays} 天`]),
       ...(cooling > 0 ? [`冷却 ${cooling}`] : []),
     ].filter(part => part !== '')
-    void ui
     return parts.join(' · ')
   }
 
   const refresh = async (ctx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } }, force = false): Promise<void> => {
-    if (ctx.ui?.setStatus === undefined || !config.status) return
+    if (!config.status) return
     if (force || Date.now() - lastBalanceAt > BALANCE_TTL_MS) {
       lastBalanceAt = Date.now()
       const accounts = listAccounts()
-      const lookups = await Promise.all(accounts.map(a => fetchCreditBalanceLookup(a).catch(() => ({ reason: '查询异常' }))))
+      const lookups = await Promise.all(accounts.map(a =>
+        fetchCreditBalanceLookup(a, AbortSignal.timeout(20_000)).catch(() => ({ reason: '查询异常' }))))
+      if (accounts.length > 0) {
+        const status = await fetchStatus(accounts[0]).catch(() => undefined)
+        streakDays = status?.streakDays
+      }
       balances.clear()
       accounts.forEach((account, index) => {
         const value = lookups[index]?.balance?.remaining
@@ -86,7 +92,8 @@ export function createStatusHub(
         diagnostics.note({ at: Date.now(), kind: 'balance', text: `余额未读到：${lookups.filter(l => l.reason !== undefined).map(l => l.reason).join('；')}` })
       }
     }
-    ctx.ui.setStatus('workbuddy', text())
+    // print/RPC 模式或会话已销毁时 setStatus 可能抛；footer 是尽力而为，不能带崩进程。
+    try { ctx.ui?.setStatus?.('workbuddy', text()) } catch { /* 尽力而为 */ }
   }
 
   return {

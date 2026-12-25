@@ -9,8 +9,8 @@
  * 现在只有这一个实现。任何一个模块都不该再自己 `JSON.parse(readFileSync(...))`。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -48,7 +48,13 @@ export function writeJsonAtomic(path: string, value: unknown, options: WriteOpti
     try {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       backupPath = `${path}.bak-${stamp}`
-      writeFileSync(backupPath, readFileSync(path, 'utf8'), 'utf8')
+      // 备份里是明文凭据，必须 0600；只保留最近 5 份，避免切号次数多了堆一片含 token 的文件。
+      writeFileSync(backupPath, readFileSync(path, 'utf8'), { encoding: 'utf8', mode: 0o600 })
+      const prefix = `${basename(path)}.bak-`
+      const older = readdirSync(dirname(path)).filter(name => name.startsWith(prefix)).sort()
+      for (const name of older.slice(0, Math.max(0, older.length - 5))) {
+        try { unlinkSync(join(dirname(path), name)) } catch { /* 尽力而为 */ }
+      }
     } catch {
       backupPath = undefined
     }
@@ -56,11 +62,11 @@ export function writeJsonAtomic(path: string, value: unknown, options: WriteOpti
 
   const tmp = `${path}.tmp`
   try {
-    writeFileSync(tmp, body, 'utf8')
+    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, path)
   } catch {
     // rename 失败（跨设备/权限）时退回直接写，至少别把内容丢掉
-    writeFileSync(path, body, 'utf8')
+    writeFileSync(path, body, { encoding: 'utf8', mode: 0o600 })
   }
   return backupPath
 }

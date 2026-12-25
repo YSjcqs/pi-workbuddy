@@ -17,7 +17,7 @@ export interface FaultDeps {
 }
 
 export interface FaultHandler {
-  onFault(providerId: string, input: { status?: number, message?: string }): Promise<void>
+  onFault(providerId: string, input: { status?: number, code?: number, message?: string }): Promise<void>
   onSuccess(providerId: string): void
   preSwitch(providerId: string): Promise<void>
 }
@@ -46,6 +46,9 @@ export function createFaultHandler(deps: FaultDeps): FaultHandler {
     if (/非信任端点|拒绝把 WorkBuddy 凭据|没有可用凭据/u.test(input.message ?? '')) return
     const account = accountOf(providerId)
     if (account === undefined) return
+    // 去重必须在记账/heal 之前：响应后 hook 与消息结束 hook 会重复报同一次失败，
+    // 若先记账，会以「刚切过去的新号」身份污染新号的 strikes。
+    if (lastSwitch !== undefined && Date.now() - lastSwitch.at < 30_000 && account.id === lastSwitch.toId) return
     const verdict = classifyError(input)
     if (verdict === undefined) return
     const ui = displayContext(resolveMaskLevel(), listAccounts())
@@ -70,7 +73,6 @@ export function createFaultHandler(deps: FaultDeps): FaultHandler {
       deps.notify(`⚠ ${ui.name(account)}：${active.detail}`, 'warning')
       return
     }
-    if (lastSwitch !== undefined && Date.now() - lastSwitch.at < 30_000 && account.id === lastSwitch.toId) return
     const next = pickNextAccount(listAccounts(), { from: account, sameProvider: true })
     if (next === undefined) {
       deps.notify(`⚠ ${ui.name(account)}：${active.detail}\n${providerId} 上没有可用备用号（/workbuddy failover）。`, 'error')

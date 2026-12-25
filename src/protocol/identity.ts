@@ -84,8 +84,16 @@ export function slotFor(account: Account): Record<string, unknown> {
   }
 }
 
+/** 由 session_start 注入，让所有切号入口共用同一个 registry 快照刷新。 */
+let registryRefresher: ((providerId: string) => void) | undefined
+
+export function setRegistryRefresher(fn: ((providerId: string) => void) | undefined): void {
+  registryRefresher = fn
+}
+
 /** 尽力刷新内存快照；旧版 pi 没这个入口就算了，/model 打开时会自己读盘。 */
 function refreshSnapshot(raw: unknown, providerId: string): void {
+  registryRefresher?.(providerId)
   try {
     const registry = (raw as { modelRegistry?: { refresh?: (o?: unknown) => Promise<unknown> } } | null | undefined)?.modelRegistry
     if (typeof registry?.refresh !== 'function') return
@@ -118,7 +126,7 @@ export async function activateAccount(account: Account, raw?: unknown): Promise<
       ...base,
       ok: true,
       ...(backupPath === undefined ? {} : { backupPath }),
-      message: `已把 ${account.label} 设为 ${providerId} 的当前账号`,
+      message: `已设为 ${providerId} 的当前账号`,
     }
   } catch (error) {
     return { ...base, ok: false, message: `写入 auth.json 失败：${error instanceof Error ? error.message : String(error)}` }

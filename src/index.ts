@@ -3,7 +3,8 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/compat'
 import { listAccounts, prepareAccounts } from './protocol/accounts.ts'
-import { activateAccount, activeUidFor, PROVIDER_IDS } from './protocol/identity.ts'
+import { activateAccount, activeUidFor, PROVIDER_IDS, setRegistryRefresher } from './protocol/identity.ts'
+import { setActiveUidLookup } from './protocol/failover.ts'
 import { createWorkbuddyProvider } from './provider/provider.ts'
 import { readConfig, debugLog, type Config } from './config.ts'
 import { AutoSignScheduler } from './checkin/auto.ts'
@@ -16,6 +17,8 @@ const LOG = '[workbuddy-proxy]'
 
 export default async function workbuddyOwn(pi: ExtensionAPI): Promise<void> {
   const config: Config = readConfig()
+  // failover 需要知道「谁是当前号」，否则 pickNextAccount 会把当前号当候选，切回自己。
+  setActiveUidLookup(activeUidFor)
   await prepareAccounts().catch((error: unknown) => {
     console.warn(`${LOG} at-rest 密钥探测失败:`, error instanceof Error ? error.message : error)
   })
@@ -77,6 +80,14 @@ export default async function workbuddyOwn(pi: ExtensionAPI): Promise<void> {
   pi.on('session_start', async (event, ctx) => {
     currentCtx = ctx
     setSessionId(sessionIdOf(ctx))
+    // 切号后刷新 pi 进程内的 OAuth/模型快照；所有 activateAccount 调用点共用这一个入口。
+    setRegistryRefresher(providerId => {
+      try {
+        const registry = (ctx as unknown as { modelRegistry?: { refresh?: (o?: unknown) => Promise<unknown> } }).modelRegistry
+        if (typeof registry?.refresh !== 'function') return
+        void Promise.resolve(registry.refresh({ providers: [providerId], allowNetwork: false })).catch(() => {})
+      } catch { /* 尽力而为 */ }
+    })
     debugLog(config, 'session_start', event.reason)
     // 后台刷新目录，不阻塞会话启动；启动自动签到同样是非阻塞的。
     void (async () => {
@@ -89,16 +100,17 @@ export default async function workbuddyOwn(pi: ExtensionAPI): Promise<void> {
       if (currentCtx !== undefined) await statusHub.refresh(currentCtx).catch(() => {})
     })()
     scheduler.start(ctx.signal)
-    ui()?.setStatus('workbuddy', statusHub.text())
+    if (config.status) ui()?.setStatus('workbuddy', statusHub.text())
   })
 
   pi.on('session_shutdown', () => {
     scheduler.stop()
+    setRegistryRefresher(undefined)
     currentCtx = undefined
   })
 
   pi.registerCommand('workbuddy', {
-    description: 'WorkBuddy 中枢（status/sign/use/model/credits/doctor/log/failover/auto/refresh）',
+    description: 'WorkBuddy 中枢（status/sign/use/model/credits/doctor/log/failover/auto/refresh/add/login）',
     getArgumentCompletions: prefix => completions(prefix),
     handler: async (args, ctx) => {
       const commandUi: CommandUi = {
@@ -109,6 +121,7 @@ export default async function workbuddyOwn(pi: ExtensionAPI): Promise<void> {
       }
       await dispatch(commandUi, args ?? '', {
         config, diagnostics, scheduler, statusHub, bundles, autoFailover,
+        signal: (ctx as unknown as { signal?: AbortSignal }).signal,
         activeModel: () => ctx.model as { provider?: string, id?: string } | undefined,
         ...(typeof (ctx as { reload?: unknown }).reload === 'function'
           ? { reload: () => (ctx as unknown as { reload(): void }).reload() } : {}),

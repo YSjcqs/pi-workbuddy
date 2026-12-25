@@ -109,7 +109,7 @@ export interface ErrorSignal {
 const hasSome = (text: string, needles: readonly string[]): boolean => needles.some(n => text.includes(n))
 
 /** 关键词表：上游的措辞会变，但业务码相对稳定，所以两边都认。 */
-const REVOKED_WORDS = ['会话已失效', 'session expired', '登录已失效', 'invalid token', 'unauthorized', 'offline user session not found']
+const REVOKED_WORDS = ['会话已失效', 'session expired', '登录已失效', 'invalid token', 'unauthorized', 'offline user session not found', '登录态失效', '登录已过期']
 const QUOTA_WORDS = ['积分不足', '积分已用尽', '积分用完', '额度不足', '额度用尽', '余额不足', '没有积分', 'quota exceeded', 'insufficient credit', 'out of credit', 'payment required']
 const RATE_WORDS = ['rate limit', 'too many requests', '环境存在异常', '请求过于频繁', '限流']
 const BUSY_WORDS = ['模型负载', '负载过高', 'overloaded', 'server busy', 'service unavailable']

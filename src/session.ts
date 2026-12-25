@@ -30,7 +30,7 @@ export interface SessionDeps {
   config: Config
   note(note: SessionNote): void
   onSettled(): void
-  onFault(providerId: string, input: { status?: number, message?: string }): Promise<void>
+  onFault(providerId: string, input: { status?: number, code?: number, message?: string }): Promise<void>
   onSuccess(providerId: string): void
   preSwitch(providerId: string, ctx: ExtensionContext): Promise<void>
   autoFailover(): boolean
@@ -91,7 +91,15 @@ export function registerSessionHooks(pi: ExtensionAPI, deps: SessionDeps): void 
     const text = message.errorMessage ?? ''
     if (text === '') return
     deps.note({ at: Date.now(), kind: 'error', provider: providerId, text: text.slice(0, 400) })
-    await deps.onFault(providerId!, { message: text })
+    // pi 把上游错误拼成一条字符串；把结构化 status/code 还原出来，别只靠关键词猜。
+    const head = text.slice(0, 160)
+    const status = /http\s*(\d{3})/iu.exec(head)?.[1]
+    const code = /(?:^|[,;]\s*|\b)code\s*[:=]?\s*(\d{4,6})\b/iu.exec(head)?.[1]
+    await deps.onFault(providerId!, {
+      message: text,
+      ...(status === undefined ? {} : { status: Number(status) }),
+      ...(code === undefined ? {} : { code: Number(code) }),
+    })
   })
 
   pi.on('before_agent_start', async (_event, ctx) => {
@@ -107,11 +115,31 @@ export function registerSessionHooks(pi: ExtensionAPI, deps: SessionDeps): void 
     const window = ctx.model?.contextWindow ?? 128_000
     const budget = Math.floor(window * 0.9)
     if (estimate(messages) <= budget) return undefined
-    const head = messages.slice(0, 1)
-    let kept = messages.slice(1)
-    while (kept.length > 4 && estimate([...head, ...kept]) > budget) kept = kept.slice(1)
-    deps.note({ at: Date.now(), kind: 'trim', text: `上下文裁剪：${messages.length} → ${head.length + kept.length} 条` })
-    return { messages: [...head, ...kept] }
+    // context 事件不含 system（docs/extensions.md:821），pi 会把 prompt/工具声明重放到返回列表之前。
+    // 从最旧的消息开始裁，并丢掉「调用已被裁掉」的 toolResult，避免拆开 toolCall/toolResult 对。
+    let kept = messages.slice()
+    while (kept.length > 4 && estimate(kept) > budget) kept = kept.slice(1)
+    const callIds = new Set<string>()
+    for (const message of kept) {
+      const content = (message as { content?: unknown }).content
+      if (!Array.isArray(content)) continue
+      for (const part of content) {
+        if (typeof part !== 'object' || part === null) continue
+        const raw = part as Record<string, unknown>
+        if (raw['type'] === 'toolCall' || raw['type'] === 'tool_call') {
+          const id = raw['id'] ?? raw['toolCallId']
+          if (typeof id === 'string') callIds.add(id)
+        }
+      }
+    }
+    const paired = kept.filter(message => {
+      const raw = message as Record<string, unknown>
+      if (raw['role'] !== 'toolResult' && raw['role'] !== 'tool') return true
+      const id = raw['toolCallId'] ?? raw['tool_call_id']
+      return typeof id !== 'string' || callIds.has(id)
+    })
+    deps.note({ at: Date.now(), kind: 'trim', text: `上下文裁剪：${messages.length} → ${paired.length} 条` })
+    return { messages: paired }
   })
 
   pi.on('tool_execution_end', (event) => {

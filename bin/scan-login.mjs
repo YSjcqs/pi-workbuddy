@@ -11,6 +11,7 @@ import { oauthStart, oauthPoll, regionOfOAuthAccount } from '../src/protocol/oau
 import { saveBookAccount } from '../src/protocol/accounts.ts'
 import { activateAccount, PROVIDER_IDS } from '../src/protocol/identity.ts'
 import { openLoginUrl } from '../src/browser.ts'
+import { readConfig } from '../src/config.ts'
 
 const args = process.argv.slice(2)
 const regionArg = args[args.indexOf('--region') + 1]
@@ -25,8 +26,11 @@ if ('error' in started) {
   console.error(`登录发起失败：${started.error}`)
   process.exit(1)
 }
-const opened = args.includes('--no-browser') ? { opened: false } : openLoginUrl(started.verificationUri)
-console.log(opened.opened ? '已用系统默认浏览器打开登录页（页面里可扫码）：' : '请打开以下链接完成登录（国内版可在页面里扫码）：')
+const opened = args.includes('--no-browser') || !readConfig().openBrowser
+  ? { opened: false } : openLoginUrl(started.verificationUri)
+console.log(opened.opened
+  ? `已用系统默认浏览器打开登录页（${region === 'cn' ? '国内版' : '国际版'}，页面里可扫码/确认）：`
+  : `请打开以下链接完成登录（${region === 'cn' ? '国内版' : '国际版'}，页面里可扫码/确认）：`)
 console.log(started.verificationUri)
 console.log(`有效期 ${Math.round(started.expiresIn / 60)} 分钟；等待登录完成…`)
 console.log('（Ctrl+C 可取消；不会打印 token 或 state）')
@@ -61,7 +65,7 @@ const id = saveBookAccount({
   ...(account.nickname === undefined ? {} : { nickname: account.nickname }),
   ...(account.enterpriseId === undefined ? {} : { enterpriseId: account.enterpriseId }),
 })
-console.log(`登录成功：账号 ${id} 已入库（${account.nickname ?? '未署名'}，uid ${account.uid.slice(0, 8)}***，域 ${account.domain}）`)
+console.log(`登录成功：账号 ${id} 已入库（uid ${account.uid.slice(0, 8)}***，域 ${account.domain}）`)
 if (activate) {
   const { listAccounts } = await import('../src/protocol/accounts.ts')
   const added = listAccounts().find(a => a.id === id)

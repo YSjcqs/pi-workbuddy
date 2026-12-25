@@ -402,7 +402,7 @@ async function fromDesktopApp(): Promise<AtRestKey> {
   } catch {
     // 最常见：探到了 Windows 的 .NET 启动器 WorkBuddy.exe —— 它无视 ELECTRON_RUN_AS_NODE，
     // 只把 activation-log 打到 stdout 并返回 0。把输出片段带出来，别让失败无声无息（issue #2）。
-    throw new Error(`密钥探测失败：${executable} 的输出不是 JSON（stdout 前 160 字节：${snippet(payload)}）`)
+    throw new Error(`密钥探测失败：${executable} 的输出不是 JSON（已省略输出内容）`)
   }
   return { key: deriveKey(secret), origin: 'app', secret }
 }

@@ -46,8 +46,9 @@ provider id：`workbuddy`（国内）、`workbuddy-global`（国际）；命令�
 
 改过扩展代码后，在已打开的 pi 会话里先敲 `/reload` 才会看到新菜单。
 
-**所有入口拿到链接后都会自动打开系统默认浏览器**（`/workbuddy add`、`/workbuddy login`、原生 `/login`、CLI 同一份 `openLoginUrl`），
-不需要再按 Enter 或手点链接；只放行已知登录域的 https URL，Windows 用 `rundll32 url.dll,FileProtocolHandler` 直传参数（不经 shell）。
+**所有入口拿到链接后都会自动打开系统默认浏览器**（`/workbuddy add`、`/workbuddy login`、CLI 用同一份 `openLoginUrl`；
+原生 `/login` 走 pi 的 `AuthEvent({type:'auth_url'})` 并保留白名单兜底），不需要再按 Enter 或手点链接；
+只放行已知登录域的 https URL，Windows 用 `rundll32 url.dll,FileProtocolHandler` 直传参数（不经 shell）。
 可用 `WB_OPEN_BROWSER=0`、settings.json 的 `workbuddy.openBrowser=false` 或 CLI 的 `--no-browser` 关闭。
 
 登录成功后凭据进账号簿（`~/.pi/agent/workbuddy/multi/`），桌面端文件不回写；槽位为空时自动激活，否则用 `/workbuddy use <id>` 切换。
@@ -72,10 +73,22 @@ provider id：`workbuddy`（国内）、`workbuddy-global`（国际）；命令�
 - 会话身份 `X-Conversation-ID` 按 pi sessionId 稳定；`developer→system`、保证 system 开头、摊平 `tool_choice`、渠道指纹中性化；
 - 故障归因只作用于自有 provider，扩展自身本地错误不记账/不换号。
 
+## 许可与第三方代码
+
+本项目 MIT（见 `LICENSE`）。`src/protocol/` 的协议/账号层移植自以下 MIT 项目，版权归各自作者，
+源文件头部保留了来源说明；本包自研部分（`src/provider/`、`src/info/`、`src/checkin/auto.ts`、
+`src/session.ts` 等）为原创实现：
+
+| 项目 | 作者 | 复用范围 |
+|---|---|---|
+| `pi-workbuddy-hub` | lucaslz | 账号解析、at-rest 解密、签到协议与批量执行、故障分级、脱敏、时间/文件辅助 |
+| `pi-provider-workbuddy` | lorlike | 上游端点、header 与业务码口径（经上一项目继承） |
+| `pi-workbuddy` | lutfi238 | SSE 帧规范化口径、native Provider 目录投影口径 |
+
 ## 验证
 
 ```bash
-npm test          # 13 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
+npm test          # 36 个离线回归（SSE 夹具、payload、目录投影、自动签到幂等、切号、诊断）
 npm run smoke     # pi -e ./src/index.ts --list-models
 ```
 

@@ -135,6 +135,11 @@ export async function oauthStart(
   return { loginId, verificationUri: authUrl, expiresIn: timeoutSeconds }
 }
 
+/** 取消/超时后清掉内存里的登录会话，不留残留条目。 */
+export function forgetLogin(loginId: string): void {
+  sessions.delete(loginId)
+}
+
 /** 轮询一次登录结果。`done` 是唯一的停止信号。 */
 export async function oauthPoll(loginId: string, region: Region): Promise<WorkBuddyOAuthPollResult> {
   const session = sessions.get(loginId)

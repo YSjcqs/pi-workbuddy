@@ -207,7 +207,7 @@ async function checkinOne(account: Account, keeper: CredentialKeeper, options: R
         if (!keeper.refreshed && await keeper.renew()) continue
         return resultOf(account, keeper, {
           outcome: 'expired',
-          message: `${lastMessage}。请重新登录该账号（桌面端登录后运行 /workbuddy sync，或 /workbuddy add 粘贴新 token）`,
+          message: `${lastMessage}。请重新登录该账号（/workbuddy add 从桌面端导入或粘贴新 token，再 /workbuddy use <id> 激活）`,
           retryable: false,
           attempts,
         }, daysLeft())
@@ -241,9 +241,9 @@ function asBillingError(error: unknown): { message: string, retryable: boolean, 
 // ---------------------------------------------------------------------------
 
 /** 一次结论 → 当天记录。成功失败都记：**没记录**和**失败**是两件事。 */
-function recordOf(result: RunOneResult): DayRecord {
+function recordOf(result: RunOneResult, day: string): DayRecord {
   return {
-    day: beijingDay(),
+    day,
     at: Date.now(),
     outcome: result.outcome,
     ...optional('credit', result.credit),
@@ -254,9 +254,14 @@ function recordOf(result: RunOneResult): DayRecord {
 
 /** 批量签到。结果顺序与入参一致（便于稳定输出）。 */
 export async function runMany(accounts: readonly Account[], options: RunOptions = {}): Promise<RunOneResult[]> {
+  const day = beijingDay()
   const results = await mapWithConcurrency(accounts, options.concurrency ?? 3, async (account) => {
     const result = await runOne(account, options)
-    saveRecord(result.account.region, result.account.id, recordOf(result))
+    // 可重试的失败（网络/网关抖动/批次取消）不落当天结论，否则会被
+    // accountsPendingToday 当成「今天已处理」，当天再没有重跑机会。
+    if (!(result.outcome === 'failed' && result.retryable)) {
+      saveRecord(result.account.region, result.account.id, recordOf(result, day))
+    }
     options.onProgress?.(result)
     return result
   })

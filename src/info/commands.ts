@@ -11,10 +11,10 @@ import { readJsonObject } from '../protocol/jsonfile.ts'
 import { beijingDay, daysLeftOf } from '../protocol/time.ts'
 import { displayContext, resolveMaskLevel } from '../protocol/mask.ts'
 import { doctorBlock, outcomeText, regionLabel, sourceLabel, type Row } from '../protocol/view.ts'
-import { fetchCreditBalanceLookup } from '../protocol/checkin.ts'
-import { runMany, summarize, totalCredit } from '../protocol/runner.ts'
+import { fetchCreditBalanceLookup, fetchStatus, type CreditLookup } from '../protocol/checkin.ts'
+import { accountsPendingToday, runMany, summarize, totalCredit } from '../protocol/runner.ts'
 import { clearFault, faultSummary, isAvailable, resetFaults } from '../protocol/failover.ts'
-import { oauthPoll, oauthStart, regionOfOAuthAccount } from '../protocol/oauth.ts'
+import { forgetLogin, oauthPoll, oauthStart, regionOfOAuthAccount } from '../protocol/oauth.ts'
 import { openLoginUrl } from '../browser.ts'
 import { activateAccount, activeUidFor, isActive, PROVIDER_IDS } from '../protocol/identity.ts'
 import { checkinSummary, type Diagnostics, type StatusHub } from './status.ts'
@@ -38,6 +38,8 @@ export interface CommandDeps {
   autoFailover: { value: boolean }
   activeModel: () => { provider?: string, id?: string } | undefined
   reload?: () => void
+  /** 命令上下文的取消信号（若有） */
+  signal?: AbortSignal
 }
 
 const SUBCOMMANDS = [
@@ -80,12 +82,71 @@ function rowOf(account: Account, ui: ReturnType<typeof displayContext>, balance?
   }
 }
 
-async function balancesOf(accounts: readonly Account[]): Promise<Map<string, number>> {
-  const out = new Map<string, number>()
-  const lookups = await Promise.all(accounts.map(a => fetchCreditBalanceLookup(a).catch(() => undefined)))
+async function mapLimited<T, R>(items: readonly T[], fn: (item: T, signal: AbortSignal) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let cursor = 0
+  const signal = AbortSignal.timeout(60_000)
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = cursor++
+      if (index >= items.length) return
+      out[index] = await fn(items[index], signal)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, Math.max(1, items.length)) }, () => worker()))
+  return out
+}
+
+async function balancesOf(accounts: readonly Account[]): Promise<{
+  balances: Map<string, number>, reasons: string[], lookups: (CreditLookup | undefined)[]
+}> {
+  const balances = new Map<string, number>()
+  const reasons: string[] = []
+  const lookups = await mapLimited(accounts, (a, signal) =>
+    fetchCreditBalanceLookup(a, signal).catch(() => ({ reason: '查询异常' }))) as CreditLookup[]
   accounts.forEach((account, index) => {
     const value = lookups[index]?.balance?.remaining
-    if (value !== undefined) out.set(recordKey(account.region, account.id), value)
+    if (value !== undefined) balances.set(recordKey(account.region, account.id), value)
+    else reasons.push(lookups[index]?.reason ?? '未知原因')
+  })
+  return { balances, reasons, lookups }
+}
+
+/** 签到活动明细（只读状态接口），不再只报一个余额总数。 */
+async function activityLines(accounts: readonly Account[]): Promise<string[]> {
+  const ui = displayContext(resolveMaskLevel(), accounts)
+  const statuses = await mapLimited(accounts, (a, signal) => fetchStatus(a, signal).catch(() => undefined))
+  const out: string[] = []
+  statuses.forEach((status, index) => {
+    if (status === undefined) return
+    // 今日分只有「已签且上游给了 todayCredit」才能报，每日额度不是已领积分。
+    const today = status.todayCheckedIn && status.todayCredit !== undefined
+      ? `今日 +${status.todayCredit}` : (status.todayCheckedIn ? '今日已签' : '今日未签')
+    const parts = [
+      ui.scrub((status.activityName ?? '未命名活动').slice(0, 80)),
+      `连签 ${status.streakDays ?? '未知'} 天`,
+      today,
+      `累计 ${status.totalCredits ?? '未知'}`,
+      `本周 ${status.weekCheckinDays ?? '未知'} 天`,
+      `每日额度 ${status.dailyCredit ?? '未知'}`,
+    ]
+    out.push(`  ${ui.name(accounts[index])}：${parts.join(' · ')}`)
+  })
+  return out
+}
+
+/** 逐条资源包明细（剩余 + 上游给的到期值），最多 4 条。 */
+function packageLines(lookups: readonly (CreditLookup | undefined)[], accounts: readonly Account[]): string[] {
+  const ui = displayContext(resolveMaskLevel(), accounts)
+  const out: string[] = []
+  lookups.forEach((lookup, index) => {
+    const items = lookup?.balance?.items ?? []
+    if (items.length === 0) return
+    out.push(`  ${ui.name(accounts[index])} 资源包 ${items.length} 个：`)
+    for (const item of items.slice(0, 4)) {
+      out.push(`    ${item.remaining}${item.expiresAt === undefined ? '' : ` · 到期 ${ui.scrub(String(item.expiresAt).slice(0, 60))}`}${item.capacityType === undefined ? '' : ` · 类型 ${item.capacityType}`}`)
+    }
+    if (items.length > 4) out.push(`    +${items.length - 4} 个更多`)
   })
   return out
 }
@@ -94,7 +155,10 @@ async function showStatus(ctx: CommandUi, deps: CommandDeps): Promise<void> {
   const accounts = listAccounts()
   if (accounts.length === 0) { ctx.notify('没有发现账号。/workbuddy add 导入桌面端凭据，或 /login 扫码。', 'warning'); return }
   const ui = displayContext(resolveMaskLevel(), accounts)
-  const balances = await balancesOf(accounts)
+  const { balances, reasons, lookups } = await balancesOf(accounts)
+  const activity = await activityLines(accounts)
+  const packages = packageLines(lookups, accounts)
+  const total = [...balances.values()].reduce((s, v) => s + v, 0)
   const lines = [
     `WorkBuddy 自研扩展 · ${beijingDay()}（北京时区）`,
     '',
@@ -104,7 +168,11 @@ async function showStatus(ctx: CommandUi, deps: CommandDeps): Promise<void> {
       return `  ${row.mark} ${row.name} · ${row.region} · ${row.expiry} · ${row.credit} · ${row.today}${row.status === '' ? '' : ` · ⚠ ${row.status}`}`
     }),
     '',
-    `  积分合计：${[...balances.values()].reduce((s, v) => s + v, 0).toFixed(2)}（${balances.size}/${accounts.length} 个账号读到余额）`,
+    ...(balances.size === 0
+      ? ['  积分合计：未知（余额接口没有应答）', ...(reasons.length > 0 ? [`  余额没读到：${[...new Set(reasons)].join('；')}`] : [])]
+      : [`  积分合计：${total.toFixed(2)}（${balances.size}/${accounts.length} 个账号读到余额）`]),
+    ...(activity.length > 0 ? ['', '  签到活动：', ...activity] : []),
+    ...(packages.length > 0 ? ['  资源包明细：', ...packages] : []),
     '',
     `  模型目录：国内 ${deps.bundles.cn.catalog().models.length} 个（${deps.bundles.cn.catalog().source}）/ 国际 ${deps.bundles.global.catalog().models.length} 个`,
     `  上游 /v3/config 顶层字段：${deps.bundles.cn.catalog().configKeys.join(', ') || '(未拉取)'}`,
@@ -123,15 +191,18 @@ async function showModel(ctx: CommandUi, deps: CommandDeps, target: string): Pro
   const cn = deps.bundles.cn
   const global = deps.bundles.global
   const all = [...cn.catalog().details.values(), ...global.catalog().details.values()]
-  if (target === '') {
+  if (target !== '' && !/^[\w./:-]+$/u.test(target)) { ctx.notify('模型名只支持字母、数字与 . / : - _', 'warning'); return }
+  const filtered = target === '' ? all : all.filter(d => d.id.includes(target))
+  const detail = target === '' ? undefined : (cn.detail(target) ?? global.detail(target))
+  if (detail === undefined) {
+    const shown = filtered.slice(0, 60)
     ctx.notify([
-      `模型 ${all.length} 个（/workbuddy model <id> 看详情）`,
-      ...all.slice(0, 30).map(d => `  ${d.id} · x${d.multiplier ?? '?'}${d.proOnly ? ' · Pro' : ''}${d.freeUntil ? ` · 免费至 ${new Date(d.freeUntil).toISOString().slice(0, 10)}` : ''}`),
-    ].join('\n'), 'info')
+      `模型 ${filtered.length} 个${target === '' ? '' : `（匹配 "${target}"）`}（/workbuddy model <id> 看详情）`,
+      ...shown.map(d => `  ${d.id} · x${d.multiplier ?? '?'}${d.proOnly ? ' · Pro' : ''}${d.freeUntil ? ` · 免费至 ${new Date(d.freeUntil).toISOString().slice(0, 10)}` : ''}`),
+      ...(filtered.length > shown.length ? [`  +${filtered.length - shown.length} 个更多，用前缀缩小范围`] : []),
+    ].join('\n'), target !== '' && filtered.length === 0 ? 'warning' : 'info')
     return
   }
-  const detail = cn.detail(target) ?? global.detail(target)
-  if (detail === undefined) { ctx.notify(`没有模型 ${target}。/workbuddy refresh 刷新目录。`, 'warning'); return }
   ctx.notify([
     `${detail.name}（${detail.id}）`,
     `  倍率 x${detail.multiplier ?? '未知'}${detail.proOnly ? ' · Pro Only' : ''}${detail.freeUntil ? ` · 免费至 ${new Date(detail.freeUntil).toISOString().slice(0, 10)}` : ''}`,
@@ -161,9 +232,11 @@ async function showDoctor(ctx: CommandUi, deps: CommandDeps): Promise<void> {
     checkinSummary(),
     '',
     '最近请求/工具事件：',
-    ...deps.diagnostics.recent(8).map(n => `  ${new Date(n.at).toISOString().slice(11, 19)} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${n.text.slice(0, 160)}`),
+    ...deps.diagnostics.recent(8).map(n => `  ${new Date(n.at).toISOString().slice(11, 19)} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext(resolveMaskLevel(), listAccounts()).scrub(n.text.slice(0, 160))}`),
   ]
-  const balances = await balancesOf(accounts)
+  const { balances, lookups } = await balancesOf(accounts)
+  const doctorPackages = packageLines(lookups, accounts)
+  lines.push('', '资源包明细：', ...(doctorPackages.length > 0 ? doctorPackages : ['  （未读到明细）']))
   for (const account of accounts) {
     lines.push(...doctorBlock({
       ...rowOf(account, ui, balances.get(recordKey(account.region, account.id))),
@@ -175,8 +248,8 @@ async function showDoctor(ctx: CommandUi, deps: CommandDeps): Promise<void> {
 
 async function signNow(ctx: CommandUi, deps: CommandDeps, target: string): Promise<void> {
   const accounts = listAccounts()
-  const selected = target === '' ? accounts : findAccounts(accounts, target)
-  if (selected.length === 0) { ctx.notify('没有账号可签到。', 'warning'); return }
+  const selected = target === '' ? accountsPendingToday(accounts) : findAccounts(accounts, target)
+  if (selected.length === 0) { ctx.notify('今日已签，无需重复（/workbuddy status 看结论）。', 'info'); return }
   const results = await runMany(selected, { concurrency: 3 })
   const ui = displayContext(resolveMaskLevel(), accounts)
   const gained = totalCredit(results)
@@ -232,7 +305,7 @@ async function addAccount(ctx: CommandUi, pasted: string, config: Config): Promi
 }
 
 /** 扫码登录：与 bin/scan-login.mjs 复用同一份 OAuth 协议层。成功后只入库；槽位为空时顺手激活。 */
-async function scanLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config): Promise<void> {
+async function scanLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config, signal?: AbortSignal): Promise<void> {
   const started = await oauthStart(region)
   if ('error' in started) { ctx.notify(`登录发起失败：${started.error}`, 'error'); return }
   const opened = config.openBrowser ? openLoginUrl(started.verificationUri) : { opened: false }
@@ -246,8 +319,10 @@ async function scanLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config
     `有效期 ${Math.round(started.expiresIn / 60)} 分钟，此命令会自动等待登录完成（无需再敲命令）…`,
   ].filter(line => line !== '').join('\n'), 'info')
   const deadline = Date.now() + started.expiresIn * 1000
+  try {
   for (;;) {
     if (Date.now() > deadline) { ctx.notify('登录超时，请重新 /workbuddy login。', 'warning'); return }
+    if (signal?.aborted === true) { ctx.notify('登录已取消。', 'warning'); return }
     await new Promise(resolve => setTimeout(resolve, 2000))
     const polled = await oauthPoll(started.loginId, region)
     if (!polled.done) continue
@@ -272,6 +347,9 @@ async function scanLogin(ctx: CommandUi, region: 'cn' | 'global', config: Config
       + (activated === '' ? ` 如需切换：/workbuddy use ${id}` : ''), 'info')
     return
   }
+  } finally {
+    forgetLogin(started.loginId)
+  }
 }
 
 export async function dispatch(ctx: CommandUi, args: string, deps: CommandDeps): Promise<void> {
@@ -283,17 +361,28 @@ export async function dispatch(ctx: CommandUi, args: string, deps: CommandDeps):
     case 'doctor': return showDoctor(ctx, deps)
     case 'key': return ctx.notify(['at-rest 密钥诊断', '', ...describeAtRestKeyDiagnostics().map(l => `  ${l}`)].join('\n'), 'info')
     case 'log': return ctx.notify(['最近诊断（不含凭据）', '', ...deps.diagnostics.recent(30).map(n =>
-      `  ${new Date(n.at).toISOString().slice(0, 19).replace('T', ' ')} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${n.text.slice(0, 200)}`)].join('\n'), 'info')
+      `  ${new Date(n.at).toISOString().slice(0, 19).replace('T', ' ')} ${n.kind}${n.provider ? ` [${n.provider}]` : ''} ${displayContext(resolveMaskLevel(), listAccounts()).scrub(n.text.slice(0, 200))}`)].join('\n'), 'info')
     case 'sign': return signNow(ctx, deps, remainder)
     case 'use': return useAccount(ctx, remainder)
     case 'add': return addAccount(ctx, remainder, deps.config)
-    case 'login': return scanLogin(ctx, remainder.trim().toLowerCase() === 'global' ? 'global' : 'cn', deps.config)
+    case 'login': {
+      const wanted = remainder.trim().toLowerCase()
+      if (wanted !== '' && wanted !== 'cn' && wanted !== 'global') {
+        return ctx.notify('区域只能是 cn 或 global。', 'warning')
+      }
+      return scanLogin(ctx, wanted === 'global' ? 'global' : 'cn', deps.config, deps.signal)
+    }
     case 'credits': {
       const accounts = listAccounts()
-      const balances = await balancesOf(accounts)
+      const { balances, reasons, lookups } = await balancesOf(accounts)
       const ui = displayContext(resolveMaskLevel(), accounts)
+      const activity = await activityLines(accounts)
+      const packages = packageLines(lookups, accounts)
       return ctx.notify(['可用积分（钱包口径）', ...accounts.map(a =>
-        `  ${ui.name(a)}：${balances.get(recordKey(a.region, a.id)) ?? '未知'}`)].join('\n'), 'info')
+        `  ${ui.name(a)}：${balances.get(recordKey(a.region, a.id)) ?? '未知'}`),
+      ...(reasons.length > 0 ? [`  没读到的原因：${[...new Set(reasons)].join('；')}`] : []),
+      ...(packages.length > 0 ? ['', '资源包明细：', ...packages] : []),
+      ...(activity.length > 0 ? ['', '签到活动：', ...activity] : [])].join('\n'), 'info')
     }
     case 'sync': {
       const accounts = listAccounts()
@@ -332,7 +421,7 @@ export async function dispatch(ctx: CommandUi, args: string, deps: CommandDeps):
     }
     case 'auto': {
       const value = remainder.trim().toLowerCase()
-      if (value === 'on') { deps.config.checkinAuto = true; return ctx.notify('自动签到已开启（下次启动/新会话生效）。', 'info') }
+      if (value === 'on') { deps.config.checkinAuto = true; return ctx.notify('自动签到已开启（本次会话生效；持久化请用 WB_CHECKIN_AUTO 或 settings.json）。', 'info') }
       if (value === 'off') { deps.config.checkinAuto = false; deps.scheduler.stop(); return ctx.notify('自动签到已关闭。', 'info') }
       return ctx.notify([
         `自动签到：${deps.config.checkinAuto ? '开启' : '关闭'}（启动 pi 即触发，无需命令）`,

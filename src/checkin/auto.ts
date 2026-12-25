@@ -49,6 +49,7 @@ export class AutoSignScheduler {
   /** session_start：立即异步跑一次，并挂跨日补签 timer。 */
   start(signal?: AbortSignal): void {
     if (!this.config.checkinAuto) return
+    this.stop() // 复位上一代，避免旧批把 running 闩死
     this.generation += 1
     const generation = this.generation
     this.controller = new AbortController()
@@ -66,6 +67,7 @@ export class AutoSignScheduler {
     this.generation += 1
     this.controller?.abort(new Error('会话结束'))
     this.controller = undefined
+    this.state.running = false
     if (this.timer !== undefined) clearTimeout(this.timer)
     this.timer = undefined
   }
@@ -76,7 +78,8 @@ export class AutoSignScheduler {
     const delay = Math.max(1000, nextBeijingMidnight() + RECHECK_OFFSET_MS - Date.now())
     this.timer = setTimeout(() => {
       if (generation !== this.generation) return
-      void this.runOnce(this.controller?.signal, generation)
+      this.run = this.runOnce(this.controller?.signal, generation)
+      void this.run
       this.scheduleRecheck(generation)
     }, delay)
     this.timer.unref?.()
@@ -91,6 +94,7 @@ export class AutoSignScheduler {
   }
 
   async runOnce(signal?: AbortSignal, generation = this.generation): Promise<void> {
+    if (generation !== this.generation) return
     if (this.state.running) return this.run
     const accounts = this.pendingAccounts(signal)
     this.state.pending = accounts.length
@@ -111,10 +115,13 @@ export class AutoSignScheduler {
       if (generation !== this.generation) return
       console.warn('[workbuddy-proxy] 自动签到异常：', error instanceof Error ? error.message : error)
     } finally {
-      this.state.running = false
-      this.state.lastRunAt = Date.now()
-      this.state.lastDay = beijingDay()
-      this.state.pending = this.pendingAccounts().length
+      // 旧批（/reload 或连续 session_start）不能改新批的状态。
+      if (generation === this.generation) {
+        this.state.running = false
+        this.state.lastRunAt = Date.now()
+        this.state.lastDay = beijingDay()
+        this.state.pending = this.pendingAccounts().length
+      }
     }
   }
 

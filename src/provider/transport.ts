@@ -68,7 +68,7 @@ export function classifyFailure(status: number, body: string): UpstreamFailure {
     session_dead: '登录态失效：/workbuddy use 或重新 /login',
     policy_reject: '服务端策略拒绝：调整请求内容',
     channel_reject: '网关渠道校验拦截：与账号/积分无关，换号无用',
-    context_overflow: 'prompt 超出模型窗口：/compact 或减小上下文',
+    context_overflow: 'context_length_exceeded：prompt 超出模型窗口，/compact 或减小上下文',
     model_busy: '模型负载高：换模型或稍后重试（不换号）',
     model_queue: '模型排队中：稍后重试或换模型（不换号）',
     soft_rate: '账号限流：/workbuddy failover 自动换号或稍后重试',
@@ -114,18 +114,26 @@ function chatHeaders(credential: AccountCredential, region: Region, sessionId: s
 }
 
 /** 统一 SSE 帧边界，修 tool_call 的 index/id 重复；不碰 delta.content。 */
-export function normalizeSse(body: ReadableStream<Uint8Array>, onActivity?: () => void): ReadableStream<Uint8Array> {
+export function normalizeSse(
+  body: ReadableStream<Uint8Array>,
+  onActivity?: () => void,
+  onFinished?: () => void,
+): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let pending = ''
   const ids = new Set<string>()
   const indexes = new Map<string, number>()
   let nextIndex = 0
+  let sawFrame = false
 
   const frame = (text: string): Uint8Array => {
     const lines = text.split(/\r?\n/u)
     const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
-    if (data === '' || data.trim() === '[DONE]') return encoder.encode(`${text}\n\n`)
+    if (data === '' || data.trim() === '[DONE]') {
+      if (data.trim() === '[DONE]') sawFrame = true
+      return encoder.encode(`${text}\n\n`)
+    }
     let value: unknown
     try {
       value = JSON.parse(data)
@@ -137,8 +145,11 @@ export function normalizeSse(body: ReadableStream<Uint8Array>, onActivity?: () =
     if (chunk['error'] !== undefined || (typeof chunk['code'] === 'number' && chunk['code'] !== 0)) {
       throw new Error(`WorkBuddy SSE 报告错误（code ${String(chunk['code'] ?? '')}）`)
     }
+    sawFrame = true
     const choices = Array.isArray(chunk['choices']) ? chunk['choices'] : []
     for (const choice of choices) {
+      const finish = (choice as Record<string, unknown>)['finish_reason']
+      if (finish !== null && finish !== undefined) sawFrame = true
       if (typeof choice !== 'object' || choice === null) continue
       const delta = (choice as Record<string, unknown>)['delta']
       if (typeof delta !== 'object' || delta === null) continue
@@ -147,10 +158,16 @@ export function normalizeSse(body: ReadableStream<Uint8Array>, onActivity?: () =
       for (const call of calls) {
         if (typeof call !== 'object' || call === null) continue
         const raw = call as Record<string, unknown>
+        const fn = typeof raw['function'] === 'object' && raw['function'] !== null
+          ? raw['function'] as Record<string, unknown> : undefined
+        // arguments 分片：无 id、无 name/type，只有 function.arguments。
+        const isFragment = raw['id'] === undefined && raw['type'] === undefined
+          && fn !== undefined && fn['name'] === undefined && typeof fn['arguments'] === 'string'
         if (!Number.isInteger(raw['index'])) {
           if (typeof raw['id'] === 'string' && indexes.has(raw['id'])) raw['index'] = indexes.get(raw['id'])
-          else if (!raw['id'] && nextIndex > 0) raw['index'] = nextIndex - 1
+          else if (isFragment && nextIndex > 0) raw['index'] = nextIndex - 1
           else {
+            // 同一帧里多个并行调用各自拿一个新 index，arguments 不会合并到错工具。
             raw['index'] = nextIndex++
             if (typeof raw['id'] === 'string') indexes.set(raw['id'], raw['index'] as number)
           }
@@ -171,27 +188,40 @@ export function normalizeSse(body: ReadableStream<Uint8Array>, onActivity?: () =
     let match: RegExpExecArray | null
     while ((match = /\r?\n\r?\n/u.exec(pending)) !== null) {
       const value = pending.slice(0, match.index)
-      if (value.length > MAX_FRAME_BYTES) throw new Error('WorkBuddy SSE 单帧过大')
+      if (Buffer.byteLength(value, 'utf8') > MAX_FRAME_BYTES) throw new Error('WorkBuddy SSE 单帧过大')
       pending = pending.slice(match.index + match[0].length)
       controller.enqueue(frame(value))
     }
-    if (valueTooLarge(pending)) throw new Error('WorkBuddy SSE 单帧过大')
-    if (final && pending.trim() !== '') {
-      controller.enqueue(frame(pending))
-      pending = ''
+    if (Buffer.byteLength(pending, 'utf8') > MAX_FRAME_BYTES) throw new Error('WorkBuddy SSE 单帧过大')
+    if (final) {
+      if (pending.trim() !== '') {
+        controller.enqueue(frame(pending))
+        pending = ''
+      }
+      // 完全没收到任何帧的空流要明确报错，不能静默 close 让会话停住。
+      if (!sawFrame) throw new Error('WorkBuddy SSE 流未返回任何帧')
     }
   }
-  const valueTooLarge = (text: string): boolean => text.length > MAX_FRAME_BYTES
 
   return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(bytes, controller) {
-      onActivity?.()
-      pending += decoder.decode(bytes, { stream: true })
-      drain(controller)
+      try {
+        onActivity?.()
+        pending += decoder.decode(bytes, { stream: true })
+        drain(controller)
+      } catch (error) {
+        onFinished?.()
+        throw error
+      }
     },
     flush(controller) {
-      pending += decoder.decode()
-      drain(controller, true)
+      try {
+        pending += decoder.decode()
+        drain(controller, true)
+      } finally {
+        // 坏帧/正常收尾都必须让上层清掉 idle timer，否则每请求泄漏一个 30s 活跃句柄。
+        onFinished?.()
+      }
     },
   }))
 }
@@ -213,15 +243,23 @@ export interface ChatFetchOptions {
 export function createChatFetch(options: ChatFetchOptions): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
   const conversationId = options.sessionId ?? randomUUID()
   const idleMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS
-  const timeout = AbortSignal.timeout(options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
-  const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+  const allowedOrigins = new Set([
+    ...(options.region === 'cn'
+      ? ['https://copilot.tencent.com', 'https://www.codebuddy.cn']
+      : ['https://www.workbuddy.ai', 'https://www.codebuddy.ai']),
+    new URL(chatBase(options.credential)).origin,
+  ])
 
   return async (input, init) => {
+    // 超时按每次请求起算，并合并上层/调用方/本次 Request 的取消信号。
+    const timeout = AbortSignal.timeout(options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
+    const signals = [timeout, ...(options.signal === undefined ? [] : [options.signal])]
     const request = new Request(input, init)
+    signals.push(request.signal)
+    const signal = AbortSignal.any(signals)
     const url = new URL(request.url)
-    const expected = new URL(`${chatBase(options.credential)}${CHAT_PATH}`)
-    if (url.origin !== expected.origin || url.pathname !== CHAT_PATH || url.search
-      || request.method !== 'POST') {
+    if (!allowedOrigins.has(url.origin) || url.pathname !== CHAT_PATH || url.search
+      || url.username || url.password || request.method !== 'POST') {
       throw new Error('拒绝把 WorkBuddy 凭据发到非信任端点')
     }
     const headers = new Headers(request.headers)
@@ -265,9 +303,17 @@ export function createChatFetch(options: ChatFetchOptions): (input: RequestInfo 
     responseHeaders.delete('content-length')
 
     // idle 看门狗：帧之间超过阈值就明确报错，不让流永远 pending。
+    // finished 保证下游 flush/坏帧路径不会再 arm 一个没人清的 timer。
     const idle = new AbortController()
     let idleTimer: ReturnType<typeof setTimeout> | undefined
+    let finished = false
+    const finish = (): void => {
+      finished = true
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
     const touch = (): void => {
+      if (finished) return
       if (idleTimer !== undefined) clearTimeout(idleTimer)
       // 不 unref：超时必须是一个真实活跃的 handle，否则在 print/RPC 模式下
       // 事件循环可能先于看门狗结束，流反而变成永远 pending。
@@ -278,9 +324,9 @@ export function createChatFetch(options: ChatFetchOptions): (input: RequestInfo 
       start(controller) {
         const reader = response.body!.getReader()
         const onAbort = (): void => {
+          finish()
           void reader.cancel(idle.signal.reason).catch(() => {})
           controller.error(idle.signal.reason)
-          if (idleTimer !== undefined) clearTimeout(idleTimer)
         }
         if (idle.signal.aborted) { onAbort(); return }
         idle.signal.addEventListener('abort', onAbort, { once: true })
@@ -293,20 +339,20 @@ export function createChatFetch(options: ChatFetchOptions): (input: RequestInfo 
               options.onActivity?.()
               controller.enqueue(value)
             }
-            if (idleTimer !== undefined) clearTimeout(idleTimer)
+            finish()
             controller.close()
           } catch (error) {
-            if (idleTimer !== undefined) clearTimeout(idleTimer)
+            finish()
             controller.error(error)
           }
         }
         void pump()
       },
       cancel(reason) {
-        if (idleTimer !== undefined) clearTimeout(idleTimer)
+        finish()
         idle.abort(reason)
       },
     })
-    return new Response(normalizeSse(watched, touch), { status: response.status, headers: responseHeaders })
+    return new Response(normalizeSse(watched, touch, finish), { status: response.status, headers: responseHeaders })
   }
 }

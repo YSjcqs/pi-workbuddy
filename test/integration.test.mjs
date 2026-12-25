@@ -10,7 +10,7 @@ const agentDir = join(home, '.pi', 'agent')
 mkdirSync(join(agentDir, 'workbuddy'), { recursive: true })
 process.env['HOME'] = home
 process.env['PI_CODING_AGENT_DIR'] = agentDir
-for (const key of ['WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AT_REST_KEY', 'WORKBUDDY_APP_EXECUTABLE', 'WB_CHECKIN_AUTO']) delete process.env[key]
+for (const key of ['WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AT_REST_KEY', 'WORKBUDDY_APP_EXECUTABLE', 'WB_CHECKIN_AUTO', 'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'WORKBUDDY_PLUGIN_DATA_DIR']) delete process.env[key]
 
 const credentialDocument = (uid) => ({
   format: 1, accountId: uid,

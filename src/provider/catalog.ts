@@ -218,7 +218,10 @@ export async function fetchConfig(credential: AccountCredential, region: Region,
     'Referer': `${originReferer(credential)}/`,
     'User-Agent': PRODUCT_UA,
   }
-  const timeout = signal ?? AbortSignal.timeout(20_000)
+  // 上层 signal（可能是长生命周期的 session signal）不能取消目录请求自带的 20s 上限。
+  const timeout = signal === undefined
+    ? AbortSignal.timeout(20_000)
+    : AbortSignal.any([signal, AbortSignal.timeout(20_000)])
   const read = async (path: string): Promise<CatalogSnapshot> =>
     projectConfig(await readConfig(await fetch(`${base}${path}`, { headers, signal: timeout })), region, 'remote')
   try {

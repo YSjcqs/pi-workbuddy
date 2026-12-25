@@ -20,7 +20,8 @@ export function isAllowedLoginUrl(value: string): boolean {
   if (/[\s"'<>\\^|`]/u.test(value) || /[\u0000-\u001f]/u.test(value)) return false
   try {
     const url = new URL(value)
-    return url.protocol === 'https:' && ALLOWED_HOSTS.has(url.hostname.toLowerCase())
+    return url.protocol === 'https:' && url.username === '' && url.password === ''
+      && ALLOWED_HOSTS.has(url.hostname.toLowerCase())
   } catch {
     return false
   }

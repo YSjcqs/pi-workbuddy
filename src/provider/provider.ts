@@ -12,11 +12,12 @@ import { createChatFetch, REQUEST_TIMEOUT_MS } from './transport.ts'
 import { preparePayload } from './payload.ts'
 import { PROVIDER_IDS, PROVIDER_NAMES, readSlot, slotToCredential, type OAuthSlot } from '../protocol/identity.ts'
 import { refreshCredential } from '../protocol/checkin.ts'
-import { oauthPoll, oauthStart, regionOfOAuthAccount } from '../protocol/oauth.ts'
+import { forgetLogin, oauthPoll, oauthStart, regionOfOAuthAccount } from '../protocol/oauth.ts'
 import { chatBase, type Region } from '../protocol/upstream.ts'
-import { openLoginUrl } from '../browser.ts'
+import { openLoginUrl, isAllowedLoginUrl } from '../browser.ts'
 import { readConfig } from '../config.ts'
-import type { AccountCredential } from '../protocol/accounts.ts'
+import { getSessionId } from '../session.ts'
+import { saveBookAccount, type AccountCredential } from '../protocol/accounts.ts'
 
 export interface ProviderBundle {
   provider: Record<string, unknown>
@@ -49,6 +50,8 @@ function requestOptions(region: Region, options: Record<string, unknown> | undef
   const callerOnPayload = options?.['onPayload']
   return {
     ...options,
+    // 与 createChatFetch 用同一个会话 id，保证 X-Conversation-ID 与 pi 侧会话身份一致。
+    ...(sessionId === undefined ? {} : { sessionId }),
     apiKey: 'workbuddy-managed',
     maxRetries: options?.['maxRetries'] ?? 0,
     timeoutMs: options?.['timeoutMs'] ?? REQUEST_TIMEOUT_MS,
@@ -66,6 +69,12 @@ function requestOptions(region: Region, options: Record<string, unknown> | undef
       return replacement === undefined ? prepared : preparePayload(replacement)
     },
   }
+}
+
+/** pi 把会话 id 放在 SimpleStreamOptions.sessionId；退回 session_start 记下的 id。 */
+function sessionId(options?: Record<string, unknown>): string | undefined {
+  const value = options?.['sessionId']
+  return typeof value === 'string' && value !== '' ? value : getSessionId()
 }
 
 export function createWorkbuddyProvider(region: Region, api: StreamApi): ProviderBundle {
@@ -90,27 +99,42 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
         name: PROVIDER_NAMES[region],
         isSubscription: true,
         loginLabel: region === 'cn' ? '扫码登录 WorkBuddy 国内版' : '登录 WorkBuddy AI 国际版',
-        async login(callbacks: Record<string, unknown>): Promise<OAuthSlot> {
+        async login(interaction: Record<string, unknown>): Promise<OAuthSlot> {
           const started = await oauthStart(region)
           if ('error' in started) throw new Error(started.error)
-          const onAuth = callbacks['onAuth']
-          if (typeof onAuth === 'function') {
-            ;(onAuth as (v: unknown) => void)({
-              url: started.verificationUri,
-              instructions: '在浏览器中打开链接并登录，完成后此处会自动继续',
-            })
+          const url = started.verificationUri
+          const instructions = '在浏览器中打开链接并登录，完成后此处会自动继续'
+          // 完整 Provider 的 /login 收到 {signal, prompt, notify}（AuthEvent）；
+          // legacy ProviderConfig 经 adaptOAuth 转出的才是 {onAuth, onProgress, signal}。两种都接。
+          const notify = typeof interaction['notify'] === 'function'
+            ? interaction['notify'] as (event: Record<string, unknown>) => void : undefined
+          const onAuth = typeof interaction['onAuth'] === 'function'
+            ? interaction['onAuth'] as (v: unknown) => void : undefined
+          // 上游给的 authUrl 不可信：先过白名单，再决定交给谁打开。
+          if (!isAllowedLoginUrl(url)) throw new Error('登录链接不在允许的域名内，已阻止自动打开')
+          const openBrowser = readConfig().openBrowser
+          let opened = { opened: false }
+          if (notify !== undefined) {
+            // 完整 Provider 的 AuthEvent(auth_url) 会让 pi 自己打开默认浏览器；
+            // 不能再调 openLoginUrl，否则同一 URL 开两次。关闭开关时只发 info，保留手动出口。
+            if (openBrowser) { notify({ type: 'auth_url', url, instructions }); opened = { opened: true } }
+            else notify({ type: 'info', message: `请在浏览器打开：${url}` })
+          } else {
+            onAuth?.({ url, instructions })
+            if (openBrowser) opened = openLoginUrl(url) // legacy 形状没有 pi 原生打开能力
           }
-          // 所有登录入口（含原生 /login）都自动打开系统默认浏览器，不需要再按 Enter 或点链接。
-          // URL 走白名单校验，绝不拼进 shell；开关与 /workbuddy login、CLI 共用。
-          const opened = readConfig().openBrowser ? openLoginUrl(started.verificationUri) : { opened: false }
-          const onProgress = callbacks['onProgress']
-          if (typeof onProgress === 'function') {
-            ;(onProgress as (v: string) => void)(opened.opened
-              ? '已用系统默认浏览器打开登录页，等待你在页面里扫码/确认…'
-              : `等待登录… 如未自动打开浏览器，请手动打开：${started.verificationUri}`)
+          const progress = (message: string): void => {
+            if (notify !== undefined) notify({ type: 'progress', message })
+            else if (typeof interaction['onProgress'] === 'function') {
+              ;(interaction['onProgress'] as (v: string) => void)(message)
+            }
           }
-          const signal = callbacks['signal'] as AbortSignal | undefined
+          progress(opened.opened
+            ? '已用系统默认浏览器打开登录页，等待你在页面里扫码/确认…'
+            : `等待登录… 如未自动打开浏览器，请手动打开：${url}`)
+          const signal = interaction['signal'] as AbortSignal | undefined
           const deadline = Date.now() + started.expiresIn * 1000
+          try {
           while (Date.now() < deadline) {
             if (signal?.aborted === true) throw new Error('登录已取消')
             await new Promise(resolve => setTimeout(resolve, 2000))
@@ -119,7 +143,17 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
             if ('error' in polled) throw new Error(polled.error)
             const account = polled.account
             if (regionOfOAuthAccount(account) !== region) throw new Error('该账号属于另一区域，请用对应 /login 入口')
-            catalog = fallbackCatalog(region)
+            // 原生 /login 写的是 pi 的 auth.json；账号簿也要有一份，
+            // 否则该号不会出现在 status/credits/sign/doctor/footer 里。
+            if (account.uid !== '') {
+              saveBookAccount({
+                accessToken: account.accessToken, refreshToken: account.refreshToken,
+                expiresAtMs: account.expiresAtMs, domain: account.domain, uid: account.uid,
+                ...(account.uin === undefined ? {} : { uin: account.uin }),
+                ...(account.nickname === undefined ? {} : { nickname: account.nickname }),
+                ...(account.enterpriseId === undefined ? {} : { enterpriseId: account.enterpriseId }),
+              })
+            }
             return {
               type: 'oauth',
               access: account.accessToken,
@@ -130,6 +164,9 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
             }
           }
           throw new Error('登录超时，请重试')
+          } finally {
+            forgetLogin(started.loginId)
+          }
         },
         async refresh(credentials: OAuthSlot, signal?: AbortSignal): Promise<OAuthSlot> {
           const current = slotToCredential(credentials)
@@ -187,10 +224,10 @@ export function createWorkbuddyProvider(region: Region, api: StreamApi): Provide
       }
     },
     stream(model: unknown, context: unknown, options?: Record<string, unknown>) {
-      return api.stream(model, context, requestOptions(region, options, (context as { sessionId?: string })?.sessionId))
+      return api.stream(model, context, requestOptions(region, options, sessionId(options)))
     },
     streamSimple(model: unknown, context: unknown, options?: Record<string, unknown>) {
-      return api.streamSimple(model, context, requestOptions(region, options, (context as { sessionId?: string })?.sessionId))
+      return api.streamSimple(model, context, requestOptions(region, options, sessionId(options)))
     },
   }
 
